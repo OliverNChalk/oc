@@ -1,0 +1,26 @@
+---
+name: ci
+
+on:
+  push:
+    branches:
+      - "**"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  om-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/nix-installer-action@v16
+        with:
+          github-token: ${{ secrets.CI_READ || github.token }}
+      - uses: DeterminateSystems/magic-nix-cache-action@v8
+      - run: nix develop --command om ci
+        env:
+          GIT_CONFIG_COUNT: ${{ secrets.CI_READ && '1' || '0' }}
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.CI_READ }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
