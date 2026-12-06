@@ -9,3 +9,4 @@ license.workspace = true
 workspace = true
 
 [dev-dependencies]
+libc.workspace = true

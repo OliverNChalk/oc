@@ -45,6 +45,7 @@ use_self = "warn"
 non_ascii_idents = "warn"
 
 [workspace.dependencies]
+libc = "0.2.191"
 
 [profile.release]
 opt-level = 3
