@@ -4,49 +4,69 @@
 //! behind and is lapped, [`Consumer::try_read`] returns [`ReadError::Lag`] and
 //! the consumer decides whether that is fatal.
 
+use std::alloc::{Allocator, Global, Layout};
 use std::cell::UnsafeCell;
 use std::fmt::{Display, Formatter};
 use std::mem::MaybeUninit;
+use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use crate::shared::AlignedU64;
 
-/// Creates a queue with `capacity` slots.
+/// Creates a queue with `capacity` slots on the heap.
+///
+/// See [`new_in`].
+#[must_use]
+pub fn new<T>(capacity: usize) -> (Producer<T>, Consumer<T>)
+where
+    T: Copy,
+{
+    new_in(capacity, Global)
+}
+
+/// Creates a queue with `capacity` slots allocated with `alloc`.
 ///
 /// # Note
 ///
 /// The consumer's lag check triggers when it is `capacity` items behind, so
 /// at most `capacity - 1` unread items are readable.
 ///
-/// All pages of the slots are touched here, so the first lap of writes takes
-/// no page faults.
+/// All pages of the slots are prefaulted here, so the first lap of writes
+/// takes no page faults and a failed fault happens here.
 ///
 /// # Panics
 ///
 /// - If `capacity` is not a power of 2.
 /// - If `capacity` is 1.
+/// - If `T` is zero-sized.
+/// - If `alloc` fails.
 #[must_use]
-pub fn new<T: Copy>(capacity: usize) -> (Producer<T>, Consumer<T>) {
+pub fn new_in<T, A>(capacity: usize, alloc: A) -> (Producer<T, A>, Consumer<T, A>)
+where
+    T: Copy,
+    A: Allocator,
+{
     assert!(capacity.is_power_of_two(), "capacity must be a power of 2; capacity={capacity}");
     assert!(capacity > 1, "capacity 1 has no readable slot; capacity={capacity}");
+    assert!(
+        size_of::<T>() > 0,
+        "zero-sized items not supported; type={}",
+        std::any::type_name::<T>()
+    );
 
-    let queue = Arc::new(Queue {
-        write_counter: AlignedU64::new(0),
-        slots: (0..capacity)
-            .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
-            .collect(),
-    });
+    let layout = Layout::array::<UnsafeCell<MaybeUninit<T>>>(capacity).unwrap();
+    let Ok(slots) = alloc.allocate(layout) else {
+        panic!("allocate failed; layout={layout:?}");
+    };
+    let slots = slots.cast::<UnsafeCell<MaybeUninit<T>>>();
+    unsafe { oc_alloc::prefault(slots.as_ptr().cast(), layout.size()) };
+    let slots =
+        unsafe { Box::from_raw_in(ptr::slice_from_raw_parts_mut(slots.as_ptr(), capacity), alloc) };
+
+    let queue = Arc::new(Queue { write_counter: AlignedU64::new(0), slots });
     let buffer = UnsafeCell::raw_get(queue.slots.as_ptr());
     let mask = capacity as u64 - 1;
-
-    // Touch each page of the slots.
-    let bytes = capacity * size_of::<T>();
-    let mut offset = 0;
-    while offset < bytes {
-        unsafe { buffer.cast::<u8>().add(offset).write_volatile(0) };
-        offset += 4096 - (buffer.addr() + offset) % 4096;
-    }
 
     (
         Producer { queue: Arc::clone(&queue), buffer, mask, local_write_counter: 0 },
@@ -54,14 +74,22 @@ pub fn new<T: Copy>(capacity: usize) -> (Producer<T>, Consumer<T>) {
     )
 }
 
-struct Queue<T: Copy> {
+struct Queue<T, A>
+where
+    T: Copy,
+    A: Allocator,
+{
     /// Total number of items written (monotonically increasing).
     write_counter: AlignedU64,
-    slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
+    slots: Box<[UnsafeCell<MaybeUninit<T>>], A>,
 }
 
-pub struct Producer<T: Copy> {
-    queue: Arc<Queue<T>>,
+pub struct Producer<T, A = Global>
+where
+    T: Copy,
+    A: Allocator,
+{
+    queue: Arc<Queue<T, A>>,
     buffer: *mut MaybeUninit<T>,
     /// Number of slots in the ring minus one.
     mask: u64,
@@ -69,9 +97,18 @@ pub struct Producer<T: Copy> {
     local_write_counter: u64,
 }
 
-unsafe impl<T: Copy + Send> Send for Producer<T> {}
+unsafe impl<T, A> Send for Producer<T, A>
+where
+    T: Copy + Send,
+    A: Allocator + Send + Sync,
+{
+}
 
-impl<T: Copy> Producer<T> {
+impl<T, A> Producer<T, A>
+where
+    T: Copy,
+    A: Allocator,
+{
     /// Writes a value to the queue. Never blocks. May overwrite unread data.
     pub fn write(&mut self, value: &T) {
         // Write the slot.
@@ -93,17 +130,30 @@ impl<T: Copy> Producer<T> {
     }
 }
 
-pub struct Consumer<T: Copy> {
-    queue: Arc<Queue<T>>,
+pub struct Consumer<T, A = Global>
+where
+    T: Copy,
+    A: Allocator,
+{
+    queue: Arc<Queue<T, A>>,
     buffer: *mut MaybeUninit<T>,
     /// Number of slots in the ring minus one.
     mask: u64,
     local_read_counter: u64,
 }
 
-unsafe impl<T: Copy + Send> Send for Consumer<T> {}
+unsafe impl<T, A> Send for Consumer<T, A>
+where
+    T: Copy + Send,
+    A: Allocator + Send + Sync,
+{
+}
 
-impl<T: Copy> Consumer<T> {
+impl<T, A> Consumer<T, A>
+where
+    T: Copy,
+    A: Allocator,
+{
     /// Attempts to read the next value from the queue.
     pub fn try_read(&mut self) -> Result<T, ReadError> {
         if self.local_read_counter == self.queue.write_counter.load(Ordering::Acquire) {
@@ -190,6 +240,12 @@ mod tests {
     #[should_panic(expected = "capacity 1 has no readable slot")]
     fn capacity_1() {
         let _ = new::<u64>(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "zero-sized items not supported")]
+    fn zero_sized_item() {
+        let _ = new::<()>(4);
     }
 
     #[test]

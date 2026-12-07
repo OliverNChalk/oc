@@ -1,0 +1,15 @@
+[package]
+name = "oc-ring"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oc-alloc.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

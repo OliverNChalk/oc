@@ -8,5 +8,8 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+oc-alloc.workspace = true
+
 [dev-dependencies]
 libc.workspace = true

@@ -46,6 +46,7 @@ non_ascii_idents = "warn"
 
 [workspace.dependencies]
 libc = "0.2.191"
+oc-alloc = { path = "crates/alloc" }
 proptest = "1.12.0"
 serde = "1.0.229"
 serde_json = "1.0.154"
