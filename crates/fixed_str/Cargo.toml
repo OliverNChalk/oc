@@ -10,9 +10,11 @@ workspace = true
 
 [features]
 serde = ["dep:serde"]
+zerocopy = ["dep:zerocopy"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
+zerocopy = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

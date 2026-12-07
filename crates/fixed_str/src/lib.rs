@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::str::FromStr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "zerocopy", derive(zerocopy::IntoBytes, zerocopy::Immutable))]
 #[repr(transparent)]
 pub struct FixedStr<const SIZE: usize>([u8; SIZE]);
 
