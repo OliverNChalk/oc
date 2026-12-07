@@ -45,6 +45,8 @@ use_self = "warn"
 non_ascii_idents = "warn"
 
 [workspace.dependencies]
+clap = "4.2.7"
+core_affinity = "0.8.3"
 libc = "0.2.191"
 oc-alloc = { path = "crates/alloc" }
 proptest = "1.12.0"

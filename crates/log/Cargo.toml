@@ -1,0 +1,18 @@
+[package]
+name = "oc-log"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+humantime = "2.4.0"
+minstant = "0.1.7"
+seqlock = "0.2.0"
+
+[dev-dependencies]
+clap = { workspace = true, features = ["derive"] }
+core_affinity.workspace = true
