@@ -1,0 +1,9 @@
+[package]
+name = "oc-clock"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license = "Apache-2.0"
+
+[lints]
+workspace = true
