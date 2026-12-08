@@ -1,0 +1,15 @@
+[package]
+name = "oc-version-test"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+oc-version.workspace = true
+
+[build-dependencies]
+oc-version = { workspace = true, features = ["build"] }
