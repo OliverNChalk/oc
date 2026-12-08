@@ -3,6 +3,9 @@
 //! The producer writes freely without backpressure. If the consumer falls
 //! behind and is lapped, [`Consumer::try_read`] returns [`ReadError::Lag`] and
 //! the consumer decides whether that is fatal.
+//!
+//! After the producer is dropped and the consumer has no unread items,
+//! [`Consumer::try_read`] returns [`ReadError::Closed`].
 
 use std::alloc::{Allocator, Global, Layout};
 use std::cell::UnsafeCell;
@@ -10,7 +13,7 @@ use std::fmt::{Display, Formatter};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use crate::shared::AlignedU64;
 
@@ -64,7 +67,11 @@ where
     let slots =
         unsafe { Box::from_raw_in(ptr::slice_from_raw_parts_mut(slots.as_ptr(), capacity), alloc) };
 
-    let queue = Arc::new(Queue { write_counter: AlignedU64::new(0), slots });
+    let queue = Arc::new(Queue {
+        write_counter: AlignedU64::new(0),
+        closed: AtomicBool::new(false),
+        slots,
+    });
     let buffer = UnsafeCell::raw_get(queue.slots.as_ptr());
     let mask = capacity as u64 - 1;
 
@@ -81,6 +88,8 @@ where
 {
     /// Total number of items written (monotonically increasing).
     write_counter: AlignedU64,
+    /// Set when the producer is dropped.
+    closed: AtomicBool,
     slots: Box<[UnsafeCell<MaybeUninit<T>>], A>,
 }
 
@@ -130,6 +139,16 @@ where
     }
 }
 
+impl<T, A> Drop for Producer<T, A>
+where
+    T: Copy,
+    A: Allocator,
+{
+    fn drop(&mut self) {
+        self.queue.closed.store(true, Ordering::Release);
+    }
+}
+
 pub struct Consumer<T, A = Global>
 where
     T: Copy,
@@ -157,7 +176,14 @@ where
     /// Attempts to read the next value from the queue.
     pub fn try_read(&mut self) -> Result<T, ReadError> {
         if self.local_read_counter == self.queue.write_counter.load(Ordering::Acquire) {
-            return Err(ReadError::Empty);
+            if !self.queue.closed.load(Ordering::Acquire) {
+                return Err(ReadError::Empty);
+            }
+
+            // The producer may have written between the two loads.
+            if self.local_read_counter == self.queue.write_counter.load(Ordering::Acquire) {
+                return Err(ReadError::Closed);
+            }
         }
 
         // Read the slot; the producer may be overwriting it.
@@ -193,6 +219,8 @@ pub enum ReadError {
     Empty,
     /// The producer has lapped the consumer, data was lost.
     Lag,
+    /// The producer was dropped and there are no unread items.
+    Closed,
 }
 
 impl ReadError {
@@ -207,12 +235,15 @@ impl Display for ReadError {
         match self {
             Self::Empty => write!(f, "Empty queue"),
             Self::Lag => write!(f, "Consumer lapped"),
+            Self::Closed => write!(f, "Producer dropped"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -317,5 +348,68 @@ mod tests {
         let msg = Msg { wide: 0xDEAD, mid: 42, small: 7 };
         producer.write(&msg);
         assert_eq!(consumer.try_read().unwrap(), msg);
+    }
+
+    #[test]
+    fn closed_after_lag() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        for i in 0..5u64 {
+            producer.write(&i);
+        }
+        drop(producer);
+
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag)));
+        assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+    }
+
+    #[test]
+    fn closed_with_concurrent_drop() {
+        for _ in 0..1000 {
+            let (mut producer, mut consumer) = new::<u64>(4);
+
+            std::thread::scope(|scope| {
+                // Drop the producer right after the last write.
+                scope.spawn(move || {
+                    for i in 0..3u64 {
+                        producer.write(&i);
+                    }
+                });
+
+                let mut received = Vec::new();
+                loop {
+                    match consumer.try_read() {
+                        Ok(value) => received.push(value),
+                        Err(ReadError::Empty) => {}
+                        Err(ReadError::Lag) => unreachable!(),
+                        Err(ReadError::Closed) => break,
+                    }
+                }
+
+                assert_eq!(received, [0, 1, 2]);
+            });
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn closed_after_drain(written in 0..16u64, read in 0..16u64) {
+            let (mut producer, mut consumer) = new::<u64>(16);
+            let read = read % (written + 1);
+
+            for i in 0..written {
+                producer.write(&i);
+            }
+            for i in 0..read {
+                assert_eq!(consumer.try_read().unwrap(), i);
+            }
+            drop(producer);
+
+            for i in read..written {
+                assert_eq!(consumer.try_read().unwrap(), i);
+            }
+            assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+            assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+        }
     }
 }
