@@ -15,4 +15,5 @@ We do a little vibecoding, this tracks stability & code quality of each crate:
 | `log`       | `low`     | `low`   |
 | `queue`     | `low`     | `med`   |
 | `ring`      | `low`     | `med`   |
+| `utils`     | `low`     | `low`   |
 | `version`   | `low`     | `low`   |
