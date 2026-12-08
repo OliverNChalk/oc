@@ -1,0 +1,20 @@
+[package]
+name = "oc-exit"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "exit"
+harness = false
+
+[dependencies]
+libc.workspace = true
+nix = { workspace = true, features = ["poll", "signal"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2.workspace = true

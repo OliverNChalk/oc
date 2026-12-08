@@ -10,6 +10,7 @@ We do a little vibecoding, this tracks stability & code quality of each crate:
 | ----------- | --------- | ------- |
 | `alloc`     | `low`     | `med`   |
 | `clock`     | `low`     | `med`   |
+| `exit`      | `low`     | `low`   |
 | `fixed_str` | `low`     | `med`   |
 | `log`       | `low`     | `low`   |
 | `queue`     | `low`     | `med`   |
