@@ -10,9 +10,11 @@ workspace = true
 
 [features]
 serde = ["dep:serde"]
+type-hash = ["dep:oc-type-hash"]
 zerocopy = ["dep:zerocopy"]
 
 [dependencies]
+oc-type-hash = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 

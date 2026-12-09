@@ -1,0 +1,12 @@
+[package]
+name = "oc-shmem"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nix = { workspace = true, features = ["feature", "fs", "mman"] }

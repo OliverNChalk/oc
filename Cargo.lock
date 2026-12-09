@@ -540,6 +540,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "minstant"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -559,6 +568,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -619,10 +629,23 @@ dependencies = [
 name = "oc-fixed-str"
 version = "0.1.0"
 dependencies = [
+ "oc-type-hash",
  "proptest",
  "serde",
  "serde_json",
  "zerocopy",
+]
+
+[[package]]
+name = "oc-ipc"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "oc-fixed-str",
+ "oc-queue",
+ "oc-shmem",
+ "oc-type-hash",
+ "tempfile",
 ]
 
 [[package]]
@@ -642,6 +665,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oc-alloc",
+ "oc-shmem",
+ "oc-type-hash",
  "proptest",
 ]
 
@@ -651,6 +676,28 @@ version = "0.1.0"
 dependencies = [
  "oc-alloc",
  "proptest",
+]
+
+[[package]]
+name = "oc-shmem"
+version = "0.1.0"
+dependencies = [
+ "nix",
+]
+
+[[package]]
+name = "oc-type-hash"
+version = "0.1.0"
+dependencies = [
+ "oc-type-hash-derive",
+]
+
+[[package]]
+name = "oc-type-hash-derive"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

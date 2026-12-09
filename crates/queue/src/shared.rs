@@ -1,11 +1,14 @@
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64;
 
+use oc_type_hash::TypeHash;
+
 /// An [`AtomicU64`] counter aligned to 128 bytes.
 ///
 /// # Note
 ///
 /// This is two 64 byte cache lines, or one 128 byte cache line.
+#[derive(TypeHash)]
 #[repr(align(128))]
 pub(crate) struct AlignedU64(AtomicU64);
 

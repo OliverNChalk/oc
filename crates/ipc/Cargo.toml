@@ -1,0 +1,19 @@
+[package]
+name = "oc-ipc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nix = { workspace = true, features = ["event", "socket", "uio"] }
+oc-fixed-str.workspace = true
+oc-queue.workspace = true
+oc-shmem.workspace = true
+oc-type-hash.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

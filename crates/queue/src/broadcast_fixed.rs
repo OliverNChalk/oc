@@ -6,14 +6,20 @@
 //!
 //! After the producer is dropped and the consumer has no unread items,
 //! [`Consumer::try_read`] returns [`ReadError::Closed`].
+//!
+//! [`new`] makes a queue for two threads. [`create`] makes a queue in shared
+//! memory for two processes.
 
 use std::alloc::{Allocator, Global, Layout};
-use std::cell::UnsafeCell;
 use std::fmt::{Display, Formatter};
 use std::mem::MaybeUninit;
-use std::ptr;
+use std::os::fd::OwnedFd;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
+
+use oc_shmem::{Page, Shmem};
+use oc_type_hash::TypeHash;
 
 use crate::shared::AlignedU64;
 
@@ -35,7 +41,7 @@ where
 /// The consumer's lag check triggers when it is `capacity` items behind, so
 /// at most `capacity - 1` unread items are readable.
 ///
-/// All pages of the slots are prefaulted here, so the first lap of writes
+/// All pages of the queue are prefaulted here, so the first lap of writes
 /// takes no page faults and a failed fault happens here.
 ///
 /// # Panics
@@ -45,11 +51,66 @@ where
 /// - If `T` is zero-sized.
 /// - If `alloc` fails.
 #[must_use]
-pub fn new_in<T, A>(capacity: usize, alloc: A) -> (Producer<T, A>, Consumer<T, A>)
+pub fn new_in<T, A>(capacity: usize, alloc: A) -> (Producer<T, Heap<A>>, Consumer<T, Heap<A>>)
 where
     T: Copy,
     A: Allocator,
 {
+    let (layout, _) = layout::<T>(capacity);
+    let Ok(base) = alloc.allocate(layout) else {
+        panic!("allocate failed; layout={layout:?}");
+    };
+    let base = base.cast::<u8>();
+    unsafe {
+        oc_alloc::prefault(base.as_ptr(), layout.size());
+        init(base, capacity);
+    }
+    let block = Arc::new(Block { base, layout, alloc });
+
+    unsafe {
+        (
+            Producer::attach(base, Heap { _block: Arc::clone(&block) }),
+            Consumer::attach(base, Heap { _block: block }),
+        )
+    }
+}
+
+/// Creates an empty queue with `capacity` slots in shared memory.
+///
+/// Returns the mapping for this process and the fd for the other process. Each
+/// process then calls [`Producer::join`] or [`Consumer::join`].
+///
+/// # Panics
+///
+/// - If `capacity` is not a power of 2.
+/// - If `capacity` is 1.
+/// - If `T` is zero-sized.
+/// - If the alignment of `T` is above 4 KiB.
+#[must_use]
+pub fn create<T>(capacity: usize, page: Page) -> (Shmem, OwnedFd)
+where
+    T: Copy,
+{
+    let (layout, _) = layout::<T>(capacity);
+    // The smallest page, and so the lowest alignment of a mapping, is 4 KiB.
+    assert!(layout.align() <= 4096, "alignment is above 4 KiB; align={}", layout.align());
+    let (shmem, fd) = Shmem::create(layout.size(), page);
+    unsafe { init(shmem.as_ptr(), capacity) };
+
+    (shmem, fd)
+}
+
+/// Returns the hash of the shared memory layout of a queue of `T`.
+#[must_use]
+pub const fn hash<T>() -> u64
+where
+    T: TypeHash,
+{
+    oc_type_hash::mix(Header::HASH, T::HASH)
+}
+
+/// Returns the layout of a queue and the offset of its first slot.
+fn layout<T>(capacity: usize) -> (Layout, usize) {
     assert!(capacity.is_power_of_two(), "capacity must be a power of 2; capacity={capacity}");
     assert!(capacity > 1, "capacity 1 has no readable slot; capacity={capacity}");
     assert!(
@@ -58,79 +119,149 @@ where
         std::any::type_name::<T>()
     );
 
-    let layout = Layout::array::<UnsafeCell<MaybeUninit<T>>>(capacity).unwrap();
-    let Ok(slots) = alloc.allocate(layout) else {
-        panic!("allocate failed; layout={layout:?}");
-    };
-    let slots = slots.cast::<UnsafeCell<MaybeUninit<T>>>();
-    unsafe { oc_alloc::prefault(slots.as_ptr().cast(), layout.size()) };
-    let slots =
-        unsafe { Box::from_raw_in(ptr::slice_from_raw_parts_mut(slots.as_ptr(), capacity), alloc) };
-
-    let queue = Arc::new(Queue {
-        write_counter: AlignedU64::new(0),
-        closed: AtomicBool::new(false),
-        slots,
-    });
-    let buffer = UnsafeCell::raw_get(queue.slots.as_ptr());
-    let mask = capacity as u64 - 1;
-
-    (
-        Producer { queue: Arc::clone(&queue), buffer, mask, local_write_counter: 0 },
-        Consumer { queue, buffer, mask, local_read_counter: 0 },
-    )
+    Layout::new::<Header>()
+        .extend(Layout::array::<T>(capacity).unwrap())
+        .unwrap()
 }
 
-struct Queue<T, A>
-where
-    T: Copy,
-    A: Allocator,
-{
+/// Writes the header of an empty queue.
+///
+/// # Safety
+///
+/// `base` must be valid for writes of the [`layout`] of this queue.
+const unsafe fn init(base: NonNull<u8>, capacity: usize) {
+    let header = Header {
+        write_counter: AlignedU64::new(0),
+        closed: AtomicBool::new(false),
+        capacity: capacity as u64,
+    };
+    unsafe { base.cast::<Header>().write(header) };
+}
+
+#[derive(TypeHash)]
+#[repr(C)]
+struct Header {
     /// Total number of items written (monotonically increasing).
     write_counter: AlignedU64,
     /// Set when the producer is dropped.
     closed: AtomicBool,
-    slots: Box<[UnsafeCell<MaybeUninit<T>>], A>,
+    /// Number of slots in the ring.
+    capacity: u64,
 }
 
-pub struct Producer<T, A = Global>
+/// Queue memory from an allocator, shared by the two ends.
+pub struct Heap<A = Global>
 where
-    T: Copy,
     A: Allocator,
 {
-    queue: Arc<Queue<T, A>>,
-    buffer: *mut MaybeUninit<T>,
+    _block: Arc<Block<A>>,
+}
+
+struct Block<A>
+where
+    A: Allocator,
+{
+    base: NonNull<u8>,
+    layout: Layout,
+    alloc: A,
+}
+
+unsafe impl<A> Send for Block<A> where A: Allocator + Send {}
+
+unsafe impl<A> Sync for Block<A> where A: Allocator + Sync {}
+
+impl<A> Drop for Block<A>
+where
+    A: Allocator,
+{
+    fn drop(&mut self) {
+        unsafe { self.alloc.deallocate(self.base, self.layout) };
+    }
+}
+
+/// One end's pointers into a queue that `storage` keeps mapped.
+struct Ring<T, S> {
+    header: NonNull<Header>,
+    slots: *mut MaybeUninit<T>,
     /// Number of slots in the ring minus one.
     mask: u64,
+    _storage: S,
+}
+
+unsafe impl<T, S> Send for Ring<T, S>
+where
+    T: Send,
+    S: Send,
+{
+}
+
+impl<T, S> Ring<T, S> {
+    /// # Safety
+    ///
+    /// `base` must hold a queue of `T` that stays mapped while `storage` lives.
+    unsafe fn attach(base: NonNull<u8>, storage: S) -> Self {
+        // A mapping has the alignment of its pages only.
+        let align = std::cmp::max(align_of::<Header>(), align_of::<T>());
+        assert!(base.addr().get().is_multiple_of(align), "queue is not aligned; align={align}");
+
+        let header = base.cast::<Header>();
+        let capacity = unsafe { header.as_ref() }.capacity;
+        let (_, slots) = layout::<T>(capacity as usize);
+
+        Self {
+            header,
+            slots: unsafe { base.add(slots) }.cast().as_ptr(),
+            mask: capacity - 1,
+            _storage: storage,
+        }
+    }
+
+    const fn header(&self) -> &Header {
+        unsafe { self.header.as_ref() }
+    }
+
+    const fn slot(&self, counter: u64) -> *mut MaybeUninit<T> {
+        unsafe { self.slots.add((counter & self.mask) as usize) }
+    }
+}
+
+pub struct Producer<T, S = Heap>
+where
+    T: Copy,
+{
+    ring: Ring<T, S>,
     /// How many items have been written to slots.
     local_write_counter: u64,
 }
 
-unsafe impl<T, A> Send for Producer<T, A>
-where
-    T: Copy + Send,
-    A: Allocator + Send + Sync,
-{
-}
-
-impl<T, A> Producer<T, A>
+impl<T, S> Producer<T, S>
 where
     T: Copy,
-    A: Allocator,
 {
+    /// # Safety
+    ///
+    /// - See [`Ring::attach`].
+    /// - The queue must have no other producer.
+    unsafe fn attach(base: NonNull<u8>, storage: S) -> Self {
+        let ring = unsafe { Ring::attach(base, storage) };
+        let local_write_counter = ring.header().write_counter.load(Ordering::Acquire);
+
+        Self { ring, local_write_counter }
+    }
+
     /// Writes a value to the queue. Never blocks. May overwrite unread data.
     pub fn write(&mut self, value: &T) {
         // Write the slot.
-        let idx = self.local_write_counter & self.mask;
         unsafe {
-            self.buffer
-                .add(idx as usize)
+            self.ring
+                .slot(self.local_write_counter)
                 .write(MaybeUninit::new(*value));
         }
 
         // Make the item visible to the consumer.
         self.local_write_counter += 1;
-        self.queue
+        self.ring
+            .header()
             .write_counter
             .store(self.local_write_counter, Ordering::Release);
 
@@ -139,63 +270,80 @@ where
     }
 }
 
-impl<T, A> Drop for Producer<T, A>
+impl<T> Producer<T, Shmem>
 where
     T: Copy,
-    A: Allocator,
 {
-    fn drop(&mut self) {
-        self.queue.closed.store(true, Ordering::Release);
+    /// Joins the queue in `shmem` as its producer.
+    ///
+    /// # Safety
+    ///
+    /// - `shmem` must hold a queue of `T` from [`create`].
+    /// - The queue must have had no producer before: the drop of a producer
+    ///   closes the queue for good.
+    #[must_use]
+    pub unsafe fn join(shmem: Shmem) -> Self {
+        unsafe { Self::attach(shmem.as_ptr(), shmem) }
     }
 }
 
-pub struct Consumer<T, A = Global>
+impl<T, S> Drop for Producer<T, S>
 where
     T: Copy,
-    A: Allocator,
 {
-    queue: Arc<Queue<T, A>>,
-    buffer: *mut MaybeUninit<T>,
-    /// Number of slots in the ring minus one.
-    mask: u64,
+    fn drop(&mut self) {
+        self.ring.header().closed.store(true, Ordering::Release);
+    }
+}
+
+pub struct Consumer<T, S = Heap>
+where
+    T: Copy,
+{
+    ring: Ring<T, S>,
     local_read_counter: u64,
 }
 
-unsafe impl<T, A> Send for Consumer<T, A>
-where
-    T: Copy + Send,
-    A: Allocator + Send + Sync,
-{
-}
-
-impl<T, A> Consumer<T, A>
+impl<T, S> Consumer<T, S>
 where
     T: Copy,
-    A: Allocator,
 {
+    /// The consumer starts at the newest item.
+    ///
+    /// # Safety
+    ///
+    /// - See [`Ring::attach`].
+    /// - The producer must write only valid `T`.
+    unsafe fn attach(base: NonNull<u8>, storage: S) -> Self {
+        let ring = unsafe { Ring::attach(base, storage) };
+        let local_read_counter = ring.header().write_counter.load(Ordering::Acquire);
+
+        Self { ring, local_read_counter }
+    }
+
     /// Attempts to read the next value from the queue.
     pub fn try_read(&mut self) -> Result<T, ReadError> {
-        if self.local_read_counter == self.queue.write_counter.load(Ordering::Acquire) {
-            if !self.queue.closed.load(Ordering::Acquire) {
+        let header = self.ring.header();
+        if self.local_read_counter == header.write_counter.load(Ordering::Acquire) {
+            if !header.closed.load(Ordering::Acquire) {
                 return Err(ReadError::Empty);
             }
 
             // The producer may have written between the two loads.
-            if self.local_read_counter == self.queue.write_counter.load(Ordering::Acquire) {
+            if self.local_read_counter == header.write_counter.load(Ordering::Acquire) {
                 return Err(ReadError::Closed);
             }
         }
 
         // Read the slot; the producer may be overwriting it.
-        let idx = self.local_read_counter & self.mask;
-        let value = unsafe { self.buffer.add(idx as usize).read_volatile() };
+        let value = unsafe { self.ring.slot(self.local_read_counter).read_volatile() };
 
         // Order the slot read before the counter load.
         fence(Ordering::Acquire);
 
         // The producer overwrites this slot once it is `capacity` items ahead.
-        let write_counter = self.queue.write_counter.load(Ordering::Relaxed);
-        if write_counter - self.local_read_counter > self.mask {
+        let write_counter = header.write_counter.load(Ordering::Relaxed);
+        if write_counter - self.local_read_counter > self.ring.mask {
             // Discard all unread items.
             self.local_read_counter = write_counter;
 
@@ -209,6 +357,22 @@ where
         self.local_read_counter += 1;
 
         Ok(value)
+    }
+}
+
+impl<T> Consumer<T, Shmem>
+where
+    T: Copy,
+{
+    /// Joins the queue in `shmem` as its consumer, at the newest item.
+    ///
+    /// # Safety
+    ///
+    /// - `shmem` must hold a queue of `T` from [`create`].
+    /// - The producer must write only valid `T`.
+    #[must_use]
+    pub unsafe fn join(shmem: Shmem) -> Self {
+        unsafe { Self::attach(shmem.as_ptr(), shmem) }
     }
 }
 
@@ -389,6 +553,60 @@ mod tests {
                 assert_eq!(received, [0, 1, 2]);
             });
         }
+    }
+
+    #[test]
+    fn shmem_round_trip() {
+        let (shmem, fd) = create::<u64>(4, Page::Base);
+        let mut consumer = unsafe { Consumer::<u64, _>::join(shmem) };
+        let mut producer = unsafe { Producer::<u64, _>::join(Shmem::join(fd)) };
+
+        for i in 0..20u64 {
+            producer.write(&i);
+            assert_eq!(consumer.try_read().unwrap(), i);
+        }
+        drop(producer);
+
+        assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+    }
+
+    #[test]
+    #[should_panic(expected = "queue is not aligned")]
+    fn misaligned_base() {
+        let (shmem, _fd) = create::<u64>(4, Page::Base);
+        let base = unsafe { shmem.as_ptr().add(8) };
+
+        let _ = unsafe { Consumer::<u64, _>::attach(base, shmem) };
+    }
+
+    #[test]
+    #[should_panic(expected = "alignment is above 4 KiB")]
+    fn create_above_page_alignment() {
+        #[derive(Clone, Copy)]
+        #[repr(align(8192))]
+        struct Wide {
+            _pad: u8,
+        }
+
+        let _ = create::<Wide>(2, Page::Base);
+    }
+
+    #[test]
+    fn shmem_consumer_joins_at_newest() {
+        let (shmem, fd) = create::<u64>(4, Page::Base);
+        let mut producer = unsafe { Producer::<u64, _>::join(shmem) };
+
+        producer.write(&1);
+        let mut consumer = unsafe { Consumer::<u64, _>::join(Shmem::join(fd)) };
+        assert!(consumer.try_read().unwrap_err().is_empty());
+
+        producer.write(&2);
+        assert_eq!(consumer.try_read().unwrap(), 2);
+    }
+
+    #[test]
+    fn hash_differs_by_type() {
+        assert_ne!(hash::<u64>(), hash::<i64>());
     }
 
     proptest! {

@@ -52,10 +52,18 @@ libc = "0.2.191"
 mach2 = "0.7.0"
 nix = "0.32.0"
 oc-alloc = { path = "crates/alloc" }
+oc-fixed-str = { path = "crates/fixed_str" }
+oc-queue = { path = "crates/queue" }
+oc-shmem = { path = "crates/shmem" }
+oc-type-hash = { path = "crates/type_hash" }
+oc-type-hash-derive = { path = "crates/type_hash_derive" }
 oc-version = { path = "crates/version" }
 proptest = "1.12.0"
+quote = "1.0.47"
 serde = "1.0.229"
 serde_json = "1.0.154"
+syn = "2.0.119"
+tempfile = "3.27.0"
 vergen-git2 = "10.1.0"
 vergen-lib = "10.1.0"
 zerocopy = { version = "0.8.52", features = ["derive"] }

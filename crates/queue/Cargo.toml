@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 oc-alloc.workspace = true
+oc-shmem.workspace = true
+oc-type-hash.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
