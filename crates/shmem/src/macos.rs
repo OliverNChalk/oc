@@ -8,8 +8,7 @@ use nix::fcntl::OFlag;
 use nix::sys::mman::{MapFlags, shm_open, shm_unlink};
 use nix::sys::stat::Mode;
 use nix::unistd::ftruncate;
-
-use crate::Page;
+use oc_alloc::Page;
 
 /// Shared; each page is faulted in at its first use.
 pub(crate) const MAP_FLAGS: MapFlags = MapFlags::MAP_SHARED;

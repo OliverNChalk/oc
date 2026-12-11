@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::socket::{MsgFlags, recv};
+use oc_alloc::Page;
 use oc_fixed_str::FixedStr;
 use oc_queue::broadcast_fixed::{self, Consumer, JoinError, Producer};
-use oc_shmem::{Page, Shmem};
+use oc_shmem::Shmem;
 use oc_type_hash::TypeHash;
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]

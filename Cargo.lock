@@ -641,6 +641,7 @@ name = "oc-ipc"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "oc-alloc",
  "oc-fixed-str",
  "oc-queue",
  "oc-shmem",
@@ -684,6 +685,7 @@ name = "oc-shmem"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "oc-alloc",
 ]
 
 [[package]]

@@ -8,22 +8,11 @@ use std::ptr::NonNull;
 use nix::errno::Errno;
 use nix::sys::mman::{ProtFlags, mmap, munmap};
 use nix::sys::stat::fstat;
-use nix::unistd::{SysconfVar, sysconf};
+use oc_alloc::Page;
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 mod os;
-
-/// Page size of a [`Shmem`].
-#[derive(Debug, Clone, Copy)]
-pub enum Page {
-    /// The base page of the system: 4 KiB on `x86_64`, 16 KiB on Apple
-    /// Silicon.
-    Base,
-    /// 2 MiB pages from the `HugeTLB` pool.
-    #[cfg(target_os = "linux")]
-    Mib2,
-}
 
 /// A mapping of a memory region that an fd shares between processes.
 pub struct Shmem {
@@ -40,12 +29,7 @@ impl Shmem {
     /// [`join`](Self::join) the region. The region cannot be resized.
     #[must_use]
     pub fn create(len: usize, page: Page) -> (Self, OwnedFd) {
-        let page_len = match page {
-            Page::Base => sysconf(SysconfVar::PAGE_SIZE).unwrap().unwrap() as usize,
-            #[cfg(target_os = "linux")]
-            Page::Mib2 => 2 * 1024 * 1024,
-        };
-        let fd = os::create(len.next_multiple_of(page_len), page);
+        let fd = os::create(len.next_multiple_of(page.size()), page);
 
         (Self::join(&fd).unwrap(), fd)
     }
@@ -92,7 +76,7 @@ mod tests {
     fn create_rounds_up() {
         let (shmem, _fd) = Shmem::create(1, Page::Base);
 
-        assert_eq!(shmem.len(), sysconf(SysconfVar::PAGE_SIZE).unwrap().unwrap() as usize);
+        assert_eq!(shmem.len(), Page::Base.size());
     }
 
     #[test]

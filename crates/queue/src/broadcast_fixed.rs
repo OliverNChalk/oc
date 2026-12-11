@@ -19,7 +19,8 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
-use oc_shmem::{Page, Shmem};
+use oc_alloc::Page;
+use oc_shmem::Shmem;
 use oc_type_hash::TypeHash;
 
 use crate::shared::AlignedU64;

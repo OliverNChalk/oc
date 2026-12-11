@@ -6,8 +6,7 @@ use nix::fcntl::{FcntlArg, SealFlag, fcntl};
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::mman::MapFlags;
 use nix::unistd::ftruncate;
-
-use crate::Page;
+use oc_alloc::Page;
 
 /// Shared; asks the kernel to fault in all pages at the map.
 pub(crate) const MAP_FLAGS: MapFlags = MapFlags::MAP_SHARED.union(MapFlags::MAP_POPULATE);
@@ -18,6 +17,7 @@ pub(crate) fn create(len: usize, page: Page) -> OwnedFd {
     let flags = match page {
         Page::Base => MFdFlags::empty(),
         Page::Mib2 => MFdFlags::MFD_HUGETLB | MFdFlags::MFD_HUGE_2MB,
+        Page::Gib1 => MFdFlags::MFD_HUGETLB | MFdFlags::MFD_HUGE_1GB,
     };
     let fd = memfd_create("oc-shmem", MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING | flags)
         .unwrap();
@@ -36,8 +36,9 @@ pub(crate) fn create(len: usize, page: Page) -> OwnedFd {
 #[cfg(test)]
 mod tests {
     use nix::unistd::ftruncate;
+    use oc_alloc::Page;
 
-    use crate::{Page, Shmem};
+    use crate::Shmem;
 
     #[test]
     fn sealed() {

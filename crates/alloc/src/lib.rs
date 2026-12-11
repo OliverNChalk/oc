@@ -1,8 +1,6 @@
-#[cfg(target_os = "linux")]
-mod huge_tlb;
+mod page;
 
-#[cfg(target_os = "linux")]
-pub use huge_tlb::HugeTlb;
+pub use page::Page;
 
 const PAGE: usize = 4096;
 

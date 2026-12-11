@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 nix = { workspace = true, features = ["event", "socket", "uio"] }
+oc-alloc.workspace = true
 oc-fixed-str.workspace = true
 oc-queue.workspace = true
 oc-shmem.workspace = true
