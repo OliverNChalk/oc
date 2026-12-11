@@ -1,6 +1,9 @@
 //! Readiness through kqueue. For development.
 
+use std::io;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -9,6 +12,11 @@ use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 
 /// No flag sets close-on-exec here; the client closes the fd after the map.
 pub(crate) const RECV_FLAGS: libc::c_int = 0;
+
+/// Connects to the socket at `path`. The kernel refuses a full accept queue.
+pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(path)
+}
 
 /// Tells when an fd of a set is readable.
 pub(crate) struct Poller(Kqueue);

@@ -49,7 +49,8 @@ const REPLY_NAME_IN_USE: u8 = 5;
 ///
 /// # Errors
 ///
-/// - [`Error::Io`] if there is no server at `path`.
+/// - [`Error::Io`] if there is no server at `path`, or if the accept queue of
+///   the server is full (`EAGAIN` on Linux).
 /// - [`Error::ReplyTimeout`] if the reply does not come within 50 ms. This time
 ///   includes the wait for the server's next poll and its `serve`.
 /// - The reason if the server rejects the client, or [`Error::Closed`] if it
@@ -68,7 +69,7 @@ pub unsafe fn connect<T>(
 where
     T: Copy + TypeHash,
 {
-    unsafe { logon(UnixStream::connect(path)?, name) }
+    unsafe { logon(os::connect(path)?, name) }
 }
 
 /// Sends the logon on `stream` and joins the queue of the reply.
@@ -1009,6 +1010,26 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "connect waited too long; elapsed={elapsed:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_accept_queue() {
+        let (_dir, path) = socket();
+        let listener = UnixListener::bind(&path).unwrap();
+        // One connection in the queue fills a backlog of 0.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&path).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(unsafe { connect::<Msg>(&path, NAME) }.map(drop)));
+
+        let res = match rx.recv_timeout(WAIT) {
+            Ok(res) => res,
+            // `Timeout` if `connect` blocks, `Disconnected` if it panics.
+            Err(err) => panic!("no result from connect; err={err:?}"),
+        };
+        assert!(matches!(res, Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EAGAIN)));
     }
 
     #[test]

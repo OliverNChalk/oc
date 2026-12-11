@@ -1,14 +1,32 @@
 //! Readiness through epoll.
 
-use std::os::fd::AsFd;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
+use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr};
 
 /// Sets close-on-exec on an fd that arrives in a message.
 pub(crate) const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+
+/// Connects to the socket at `path`. Never blocks: a full accept queue is
+/// `EAGAIN`. The stream is non-blocking.
+pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
+    let stream = socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    socket::connect(stream.as_raw_fd(), &UnixAddr::new(path)?)?;
+
+    Ok(stream.into())
+}
 
 /// Tells when an fd of a set is readable.
 pub(crate) struct Poller(Epoll);
