@@ -630,7 +630,7 @@ mod tests {
     fn shmem_round_trip() {
         let (shmem, fd) = create::<u64>(4, Page::Base);
         let mut consumer = unsafe { Consumer::<u64, _>::join(shmem) }.unwrap();
-        let mut producer = unsafe { Producer::<u64, _>::join(Shmem::join(fd)) }.unwrap();
+        let mut producer = unsafe { Producer::<u64, _>::join(Shmem::join(fd).unwrap()) }.unwrap();
 
         for i in 0..20u64 {
             producer.write(&i);
@@ -668,7 +668,7 @@ mod tests {
         let mut producer = unsafe { Producer::<u64, _>::join(shmem) }.unwrap();
 
         producer.write(&1);
-        let mut consumer = unsafe { Consumer::<u64, _>::join(Shmem::join(fd)) }.unwrap();
+        let mut consumer = unsafe { Consumer::<u64, _>::join(Shmem::join(fd).unwrap()) }.unwrap();
         assert!(consumer.try_read().unwrap_err().is_empty());
 
         producer.write(&2);
@@ -699,7 +699,7 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         file.set_len(100).unwrap();
 
-        let res = unsafe { Consumer::<u64, _>::join(Shmem::join(&file)) };
+        let res = unsafe { Consumer::<u64, _>::join(Shmem::join(&file).unwrap()) };
 
         assert_eq!(res.err(), Some(JoinError::Short { need: size_of::<Header>(), len: 100 }));
     }
@@ -711,7 +711,7 @@ mod tests {
         for len in [need, need - 1] {
             let file = tempfile::tempfile().unwrap();
             file.set_len(len as u64).unwrap();
-            let shmem = Shmem::join(&file);
+            let shmem = Shmem::join(&file).unwrap();
             unsafe { shmem.as_ptr().cast::<Header>().as_ref() }
                 .capacity
                 .store(4, Ordering::Relaxed);

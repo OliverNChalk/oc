@@ -6,10 +6,9 @@ use std::time::Duration;
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
-use nix::sys::socket::MsgFlags;
 
 /// No flag sets close-on-exec here; the client closes the fd after the map.
-pub(crate) const RECV_FLAGS: MsgFlags = MsgFlags::empty();
+pub(crate) const RECV_FLAGS: libc::c_int = 0;
 
 /// Tells when an fd of a set is readable.
 pub(crate) struct Poller(Kqueue);

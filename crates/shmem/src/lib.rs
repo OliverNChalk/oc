@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, OwnedFd};
 use std::ptr::NonNull;
 
+use nix::errno::Errno;
 use nix::sys::mman::{ProtFlags, mmap, munmap};
 use nix::sys::stat::fstat;
 use nix::unistd::{SysconfVar, sysconf};
@@ -46,29 +47,24 @@ impl Shmem {
         };
         let fd = os::create(len.next_multiple_of(page_len), page);
 
-        (Self::join(&fd), fd)
+        (Self::join(&fd).unwrap(), fd)
     }
 
     /// Maps the region behind `fd`.
     ///
     /// On Linux, the kernel is asked to fault in all pages here. It can fault
     /// in fewer with no error.
-    #[must_use]
-    pub fn join(fd: impl AsFd) -> Self {
-        let len = fstat(&fd).unwrap().st_size as usize;
+    ///
+    /// # Errors
+    ///
+    /// If `fstat` or `mmap` fails. `EINVAL` if the region is empty.
+    pub fn join(fd: impl AsFd) -> std::io::Result<Self> {
+        let len = NonZeroUsize::new(fstat(&fd)?.st_size as usize).ok_or(Errno::EINVAL)?;
         let ptr = unsafe {
-            mmap(
-                None,
-                NonZeroUsize::new(len).unwrap(),
-                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
-                os::MAP_FLAGS,
-                fd,
-                0,
-            )
-        }
-        .unwrap();
+            mmap(None, len, ProtFlags::PROT_READ | ProtFlags::PROT_WRITE, os::MAP_FLAGS, fd, 0)
+        }?;
 
-        Self { ptr: ptr.cast(), len }
+        Ok(Self { ptr: ptr.cast(), len: len.get() })
     }
 
     #[must_use]
@@ -102,7 +98,7 @@ mod tests {
     #[test]
     fn join_shares_memory() {
         let (creator, fd) = Shmem::create(4096, Page::Base);
-        let joiner = Shmem::join(fd);
+        let joiner = Shmem::join(fd).unwrap();
 
         unsafe { creator.as_ptr().add(100).write(42) };
 
