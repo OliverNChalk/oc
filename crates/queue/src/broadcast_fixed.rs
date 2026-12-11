@@ -110,6 +110,29 @@ where
     oc_type_hash::mix(Header::HASH, T::HASH)
 }
 
+/// Returns the largest capacity of a queue of `T` that fits in `len` bytes.
+///
+/// # Panics
+///
+/// - If `T` is zero-sized.
+/// - If no queue of `T` fits in `len` bytes.
+#[must_use]
+pub const fn max_capacity<T>(len: usize) -> usize {
+    assert!(size_of::<T>() > 0, "zero-sized items not supported");
+
+    // Double the capacity while the next one fits.
+    let mut capacity = 1;
+    while let Some((layout, _)) = try_layout::<T>(2 * capacity) {
+        if layout.size() > len {
+            break;
+        }
+        capacity *= 2;
+    }
+    assert!(capacity > 1, "no queue fits");
+
+    capacity
+}
+
 /// Returns the layout of a queue and the offset of its first slot.
 fn layout<T>(capacity: usize) -> (Layout, usize) {
     assert!(capacity.is_power_of_two(), "capacity must be a power of 2; capacity={capacity}");
@@ -125,10 +148,14 @@ fn layout<T>(capacity: usize) -> (Layout, usize) {
 
 /// Returns the layout of a queue and the offset of its first slot, or `None`
 /// if it is too large.
-fn try_layout<T>(capacity: usize) -> Option<(Layout, usize)> {
-    Layout::new::<Header>()
-        .extend(Layout::array::<T>(capacity).ok()?)
-        .ok()
+const fn try_layout<T>(capacity: usize) -> Option<(Layout, usize)> {
+    let Ok(slots) = Layout::array::<T>(capacity) else {
+        return None;
+    };
+    match Layout::new::<Header>().extend(slots) {
+        Ok(layout) => Some(layout),
+        Err(_) => None,
+    }
 }
 
 /// Checks that the header in `shmem` gives a queue of `T` that fits in
@@ -738,11 +765,42 @@ mod tests {
     }
 
     #[test]
+    fn max_capacity_exact_fit() {
+        // The header and 4 slots of `u64`.
+        const NEED: usize = size_of::<Header>() + 4 * size_of::<u64>();
+        const FIT: usize = max_capacity::<u64>(NEED);
+        const SHORT: usize = max_capacity::<u64>(NEED - 1);
+
+        assert_eq!((FIT, SHORT), (4, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "no queue fits")]
+    fn max_capacity_none_fits() {
+        // One byte short of the header and 2 slots.
+        let _ = max_capacity::<u64>(size_of::<Header>() + 2 * size_of::<u64>() - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "zero-sized items not supported")]
+    fn max_capacity_zero_sized() {
+        let _ = max_capacity::<()>(4096);
+    }
+
+    #[test]
     fn hash_differs_by_type() {
         assert_ne!(hash::<u64>(), hash::<i64>());
     }
 
     proptest! {
+        #[test]
+        fn max_capacity_is_largest(len in size_of::<Header>() + 16..1 << 32) {
+            let capacity = max_capacity::<u64>(len);
+
+            assert!(layout::<u64>(capacity).0.size() <= len);
+            assert!(layout::<u64>(2 * capacity).0.size() > len);
+        }
+
         #[test]
         fn closed_after_drain(written in 0..16u64, read in 0..16u64) {
             let (mut producer, mut consumer) = new::<u64>(16);
