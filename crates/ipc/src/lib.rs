@@ -50,9 +50,8 @@ const REPLY_NAME_IN_USE: u8 = 5;
 /// # Errors
 ///
 /// - [`Error::Io`] if there is no server at `path`.
-/// - [`Error::Io`] of [`ErrorKind::WouldBlock`] if the reply does not come
-///   within 50 ms. This time includes the wait for the server's next poll and
-///   its `serve`.
+/// - [`Error::ReplyTimeout`] if the reply does not come within 50 ms. This time
+///   includes the wait for the server's next poll and its `serve`.
 /// - The reason if the server rejects the client, or [`Error::Closed`] if it
 ///   gives none.
 /// - [`Error::BadReply`], [`Error::BadFds`], [`Error::BadMap`] or
@@ -117,7 +116,7 @@ where
             Err(Errno::EAGAIN) => {
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(Error::Io(ErrorKind::WouldBlock.into()));
+                    return Err(Error::ReplyTimeout);
                 }
                 let mut fd =
                     libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -193,6 +192,8 @@ pub enum Error {
     Full,
     /// The logon did not reach the server in time. It can be transient.
     LogonTimeout,
+    /// The reply of the server did not come in time. It can be transient.
+    ReplyTimeout,
     /// The server could not read the logon.
     BadLogon,
     /// The server does not serve this queue: the client and server versions
@@ -228,6 +229,7 @@ impl Display for Error {
             Self::Io(err) => write!(f, "I/O failed; err={err}"),
             Self::Full => write!(f, "Server full"),
             Self::LogonTimeout => write!(f, "Logon timed out"),
+            Self::ReplyTimeout => write!(f, "Reply timed out"),
             Self::BadLogon => write!(f, "Server could not read the logon"),
             Self::UnknownQueue => write!(f, "Server does not serve this queue"),
             Self::NameInUse => write!(f, "Name in use"),
@@ -1002,7 +1004,7 @@ mod tests {
         }
 
         let (res, elapsed) = client.join().unwrap();
-        assert!(matches!(res, Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock));
+        assert!(matches!(res, Err(Error::ReplyTimeout)));
         assert!(
             elapsed < Duration::from_millis(500),
             "connect waited too long; elapsed={elapsed:?}"
