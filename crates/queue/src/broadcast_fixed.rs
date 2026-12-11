@@ -1,8 +1,9 @@
 //! Fixed-size single-producer single-consumer broadcast queue.
 //!
 //! The producer writes freely without backpressure. If the consumer falls
-//! behind and is lapped, [`Consumer::try_read`] returns [`ReadError::Lag`] and
-//! the consumer decides whether that is fatal.
+//! behind and is lapped, [`Consumer::try_read`] returns [`ReadError::Lag`] with
+//! the number of items it missed, and the consumer decides whether that is
+//! fatal.
 //!
 //! After the producer is dropped and the consumer has no unread items,
 //! [`Consumer::try_read`] returns [`ReadError::Closed`].
@@ -343,11 +344,12 @@ where
 
         // The producer overwrites this slot once it is `capacity` items ahead.
         let write_counter = header.write_counter.load(Ordering::Relaxed);
-        if write_counter - self.local_read_counter > self.ring.mask {
+        let unread = write_counter - self.local_read_counter;
+        if unread > self.ring.mask {
             // Discard all unread items.
             self.local_read_counter = write_counter;
 
-            return Err(ReadError::Lag);
+            return Err(ReadError::Lag(unread));
         }
 
         // Value is safe to assume init.
@@ -381,8 +383,8 @@ where
 pub enum ReadError {
     /// There is no new data in the queue.
     Empty,
-    /// The producer has lapped the consumer, data was lost.
-    Lag,
+    /// The producer has lapped the consumer, which missed this many items.
+    Lag(u64),
     /// The producer was dropped and there are no unread items.
     Closed,
 }
@@ -398,7 +400,7 @@ impl Display for ReadError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => write!(f, "Empty queue"),
-            Self::Lag => write!(f, "Consumer lapped"),
+            Self::Lag(missed) => write!(f, "Consumer lapped; missed={missed}"),
             Self::Closed => write!(f, "Producer dropped"),
         }
     }
@@ -459,7 +461,7 @@ mod tests {
             producer.write(&i);
         }
 
-        assert!(matches!(consumer.try_read(), Err(ReadError::Lag)));
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(5))));
     }
 
     #[test]
@@ -478,7 +480,7 @@ mod tests {
         for i in 0..4u64 {
             producer.write(&i);
         }
-        assert!(matches!(consumer.try_read(), Err(ReadError::Lag)));
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(4))));
     }
 
     #[test]
@@ -490,7 +492,7 @@ mod tests {
         }
 
         // First read detects lag and resets.
-        assert!(matches!(consumer.try_read(), Err(ReadError::Lag)));
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(5))));
 
         // Next write should be readable.
         producer.write(&99);
@@ -523,7 +525,7 @@ mod tests {
         }
         drop(producer);
 
-        assert!(matches!(consumer.try_read(), Err(ReadError::Lag)));
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(5))));
         assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
     }
 
@@ -545,7 +547,7 @@ mod tests {
                     match consumer.try_read() {
                         Ok(value) => received.push(value),
                         Err(ReadError::Empty) => {}
-                        Err(ReadError::Lag) => unreachable!(),
+                        Err(ReadError::Lag(_)) => unreachable!(),
                         Err(ReadError::Closed) => break,
                     }
                 }
@@ -628,6 +630,22 @@ mod tests {
             }
             assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
             assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+        }
+
+        #[test]
+        fn lag_counts_unread(read in 0..16u64, unread in 16..64u64) {
+            let (mut producer, mut consumer) = new::<u64>(16);
+
+            for i in 0..read {
+                producer.write(&i);
+                assert_eq!(consumer.try_read().unwrap(), i);
+            }
+            for i in 0..unread {
+                producer.write(&i);
+            }
+
+            assert!(matches!(consumer.try_read(), Err(ReadError::Lag(missed)) if missed == unread));
+            assert!(consumer.try_read().unwrap_err().is_empty());
         }
     }
 }

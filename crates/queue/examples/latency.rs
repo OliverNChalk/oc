@@ -207,7 +207,7 @@ fn two_thread<const N: usize>(
                         received.push(stamp);
                     }
                     Err(ReadError::Empty) => {}
-                    Err(ReadError::Lag) => panic!("consumer lagged; the host stalled it"),
+                    Err(ReadError::Lag(_)) => panic!("consumer lagged; the host stalled it"),
                     Err(ReadError::Closed) => unreachable!(),
                 }
             }
