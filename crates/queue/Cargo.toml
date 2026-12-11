@@ -16,3 +16,4 @@ oc-type-hash.workspace = true
 [dev-dependencies]
 libc.workspace = true
 proptest.workspace = true
+tempfile.workspace = true

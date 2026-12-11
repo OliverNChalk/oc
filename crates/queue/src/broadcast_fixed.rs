@@ -17,7 +17,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use oc_shmem::{Page, Shmem};
 use oc_type_hash::TypeHash;
@@ -70,8 +70,8 @@ where
 
     unsafe {
         (
-            Producer::attach(base, Heap { _block: Arc::clone(&block) }),
-            Consumer::attach(base, Heap { _block: block }),
+            Producer::attach(base, capacity, Heap { _block: Arc::clone(&block) }),
+            Consumer::attach(base, capacity, Heap { _block: block }),
         )
     }
 }
@@ -120,9 +120,41 @@ fn layout<T>(capacity: usize) -> (Layout, usize) {
         std::any::type_name::<T>()
     );
 
+    try_layout::<T>(capacity).unwrap()
+}
+
+/// Returns the layout of a queue and the offset of its first slot, or `None`
+/// if it is too large.
+fn try_layout<T>(capacity: usize) -> Option<(Layout, usize)> {
     Layout::new::<Header>()
-        .extend(Layout::array::<T>(capacity).unwrap())
-        .unwrap()
+        .extend(Layout::array::<T>(capacity).ok()?)
+        .ok()
+}
+
+/// Checks that the header in `shmem` gives a queue of `T` that fits in
+/// `shmem`, and returns its capacity. Reads the capacity once: the other
+/// process can change it.
+fn check<T>(shmem: &Shmem) -> Result<usize, JoinError> {
+    let len = shmem.len();
+    if len < size_of::<Header>() {
+        return Err(JoinError::Short { need: size_of::<Header>(), len });
+    }
+    let capacity = unsafe { shmem.as_ptr().cast::<Header>().as_ref() }
+        .capacity
+        .load(Ordering::Relaxed);
+    if !capacity.is_power_of_two() || capacity == 1 {
+        return Err(JoinError::Capacity(capacity));
+    }
+    let capacity = usize::try_from(capacity).map_err(|_| JoinError::Capacity(capacity))?;
+    let need = try_layout::<T>(capacity)
+        .ok_or(JoinError::Capacity(capacity as u64))?
+        .0
+        .size();
+    if need > len {
+        return Err(JoinError::Short { need, len });
+    }
+
+    Ok(capacity)
 }
 
 /// Writes the header of an empty queue.
@@ -134,7 +166,7 @@ const unsafe fn init(base: NonNull<u8>, capacity: usize) {
     let header = Header {
         write_counter: AlignedU64::new(0),
         closed: AtomicBool::new(false),
-        capacity: capacity as u64,
+        capacity: AtomicU64::new(capacity as u64),
     };
     unsafe { base.cast::<Header>().write(header) };
 }
@@ -146,8 +178,8 @@ struct Header {
     write_counter: AlignedU64,
     /// Set when the producer is dropped.
     closed: AtomicBool,
-    /// Number of slots in the ring.
-    capacity: u64,
+    /// Number of slots in the ring. Atomic: the other process can write it.
+    capacity: AtomicU64,
 }
 
 /// Queue memory from an allocator, shared by the two ends.
@@ -199,20 +231,19 @@ where
 impl<T, S> Ring<T, S> {
     /// # Safety
     ///
-    /// `base` must hold a queue of `T` that stays mapped while `storage` lives.
-    unsafe fn attach(base: NonNull<u8>, storage: S) -> Self {
+    /// `base` must hold a queue of `T` with `capacity` slots that stays mapped
+    /// while `storage` lives.
+    unsafe fn attach(base: NonNull<u8>, capacity: usize, storage: S) -> Self {
         // A mapping has the alignment of its pages only.
         let align = std::cmp::max(align_of::<Header>(), align_of::<T>());
         assert!(base.addr().get().is_multiple_of(align), "queue is not aligned; align={align}");
 
-        let header = base.cast::<Header>();
-        let capacity = unsafe { header.as_ref() }.capacity;
-        let (_, slots) = layout::<T>(capacity as usize);
+        let (_, slots) = layout::<T>(capacity);
 
         Self {
-            header,
+            header: base.cast(),
             slots: unsafe { base.add(slots) }.cast().as_ptr(),
-            mask: capacity - 1,
+            mask: capacity as u64 - 1,
             _storage: storage,
         }
     }
@@ -243,8 +274,8 @@ where
     ///
     /// - See [`Ring::attach`].
     /// - The queue must have no other producer.
-    unsafe fn attach(base: NonNull<u8>, storage: S) -> Self {
-        let ring = unsafe { Ring::attach(base, storage) };
+    unsafe fn attach(base: NonNull<u8>, capacity: usize, storage: S) -> Self {
+        let ring = unsafe { Ring::attach(base, capacity, storage) };
         let local_write_counter = ring.header().write_counter.load(Ordering::Acquire);
 
         Self { ring, local_write_counter }
@@ -277,14 +308,22 @@ where
 {
     /// Joins the queue in `shmem` as its producer.
     ///
+    /// # Errors
+    ///
+    /// If the capacity in the header is bad or the queue does not fit in
+    /// `shmem`.
+    ///
     /// # Safety
     ///
-    /// - `shmem` must hold a queue of `T` from [`create`].
+    /// - `shmem` must hold a queue of `T` from [`create`], but its capacity can
+    ///   be bad and `shmem` can be short: `join` checks only that this end
+    ///   stays in `shmem`.
     /// - The queue must have had no producer before: the drop of a producer
     ///   closes the queue for good.
-    #[must_use]
-    pub unsafe fn join(shmem: Shmem) -> Self {
-        unsafe { Self::attach(shmem.as_ptr(), shmem) }
+    pub unsafe fn join(shmem: Shmem) -> Result<Self, JoinError> {
+        let capacity = check::<T>(&shmem)?;
+
+        Ok(unsafe { Self::attach(shmem.as_ptr(), capacity, shmem) })
     }
 }
 
@@ -315,8 +354,8 @@ where
     ///
     /// - See [`Ring::attach`].
     /// - The producer must write only valid `T`.
-    unsafe fn attach(base: NonNull<u8>, storage: S) -> Self {
-        let ring = unsafe { Ring::attach(base, storage) };
+    unsafe fn attach(base: NonNull<u8>, capacity: usize, storage: S) -> Self {
+        let ring = unsafe { Ring::attach(base, capacity, storage) };
         let local_read_counter = ring.header().write_counter.load(Ordering::Acquire);
 
         Self { ring, local_read_counter }
@@ -368,13 +407,43 @@ where
 {
     /// Joins the queue in `shmem` as its consumer, at the newest item.
     ///
+    /// # Errors
+    ///
+    /// If the capacity in the header is bad or the queue does not fit in
+    /// `shmem`.
+    ///
     /// # Safety
     ///
-    /// - `shmem` must hold a queue of `T` from [`create`].
-    /// - The producer must write only valid `T`.
-    #[must_use]
-    pub unsafe fn join(shmem: Shmem) -> Self {
-        unsafe { Self::attach(shmem.as_ptr(), shmem) }
+    /// - `shmem` must hold a queue of `T` from [`create`], but its capacity can
+    ///   be bad and `shmem` can be short: `join` checks only that this end
+    ///   stays in `shmem`.
+    /// - The producer must use the capacity that this consumer joins with, and
+    ///   write only valid `T`.
+    pub unsafe fn join(shmem: Shmem) -> Result<Self, JoinError> {
+        let capacity = check::<T>(&shmem)?;
+
+        Ok(unsafe { Self::attach(shmem.as_ptr(), capacity, shmem) })
+    }
+}
+
+/// An error from [`Producer::join`] or [`Consumer::join`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinError {
+    /// The capacity in the header is not a power of 2 above 1, or the queue
+    /// is too large for memory.
+    Capacity(u64),
+    /// The mapping is shorter than the queue.
+    Short { need: usize, len: usize },
+}
+
+impl Display for JoinError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capacity(capacity) => write!(f, "Bad queue capacity; capacity={capacity}"),
+            Self::Short { need, len } => {
+                write!(f, "Mapping shorter than queue; need={need}; len={len}")
+            }
+        }
     }
 }
 
@@ -560,8 +629,8 @@ mod tests {
     #[test]
     fn shmem_round_trip() {
         let (shmem, fd) = create::<u64>(4, Page::Base);
-        let mut consumer = unsafe { Consumer::<u64, _>::join(shmem) };
-        let mut producer = unsafe { Producer::<u64, _>::join(Shmem::join(fd)) };
+        let mut consumer = unsafe { Consumer::<u64, _>::join(shmem) }.unwrap();
+        let mut producer = unsafe { Producer::<u64, _>::join(Shmem::join(fd)) }.unwrap();
 
         for i in 0..20u64 {
             producer.write(&i);
@@ -578,7 +647,7 @@ mod tests {
         let (shmem, _fd) = create::<u64>(4, Page::Base);
         let base = unsafe { shmem.as_ptr().add(8) };
 
-        let _ = unsafe { Consumer::<u64, _>::attach(base, shmem) };
+        let _ = unsafe { Consumer::<u64, _>::attach(base, 4, shmem) };
     }
 
     #[test]
@@ -596,14 +665,76 @@ mod tests {
     #[test]
     fn shmem_consumer_joins_at_newest() {
         let (shmem, fd) = create::<u64>(4, Page::Base);
-        let mut producer = unsafe { Producer::<u64, _>::join(shmem) };
+        let mut producer = unsafe { Producer::<u64, _>::join(shmem) }.unwrap();
 
         producer.write(&1);
-        let mut consumer = unsafe { Consumer::<u64, _>::join(Shmem::join(fd)) };
+        let mut consumer = unsafe { Consumer::<u64, _>::join(Shmem::join(fd)) }.unwrap();
         assert!(consumer.try_read().unwrap_err().is_empty());
 
         producer.write(&2);
         assert_eq!(consumer.try_read().unwrap(), 2);
+    }
+
+    /// Returns a queue of `u64` in shared memory whose header gives `capacity`.
+    fn with_capacity(capacity: u64) -> Shmem {
+        let (shmem, _fd) = create::<u64>(4, Page::Base);
+        unsafe { shmem.as_ptr().cast::<Header>().as_ref() }
+            .capacity
+            .store(capacity, Ordering::Relaxed);
+
+        shmem
+    }
+
+    #[test]
+    fn join_bad_capacity() {
+        for capacity in [0, 1, 3, 1 << 63] {
+            let res = unsafe { Consumer::<u64, _>::join(with_capacity(capacity)) };
+
+            assert_eq!(res.err(), Some(JoinError::Capacity(capacity)));
+        }
+    }
+
+    #[test]
+    fn join_short_header() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(100).unwrap();
+
+        let res = unsafe { Consumer::<u64, _>::join(Shmem::join(&file)) };
+
+        assert_eq!(res.err(), Some(JoinError::Short { need: size_of::<Header>(), len: 100 }));
+    }
+
+    #[test]
+    fn join_exact_fit() {
+        // The header and 4 slots of `u64`.
+        let need = size_of::<Header>() + 4 * size_of::<u64>();
+        for len in [need, need - 1] {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(len as u64).unwrap();
+            let shmem = Shmem::join(&file);
+            unsafe { shmem.as_ptr().cast::<Header>().as_ref() }
+                .capacity
+                .store(4, Ordering::Relaxed);
+
+            let res = unsafe { Consumer::<u64, _>::join(shmem) };
+
+            assert_eq!(res.err(), (len < need).then_some(JoinError::Short { need, len }));
+        }
+    }
+
+    #[test]
+    fn join_short() {
+        // The largest capacity of `u64` that fits in a base page.
+        let len = with_capacity(4).len();
+        let fits = 1 << ((len - size_of::<Header>()) / size_of::<u64>()).ilog2();
+        unsafe { Consumer::<u64, _>::join(with_capacity(fits as u64)) }.unwrap();
+
+        let res = unsafe { Producer::<u64, _>::join(with_capacity(fits as u64 * 2)) };
+
+        assert_eq!(
+            res.err(),
+            Some(JoinError::Short { need: size_of::<Header>() + fits * 2 * size_of::<u64>(), len })
+        );
     }
 
     #[test]

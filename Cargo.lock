@@ -668,6 +668,7 @@ dependencies = [
  "oc-shmem",
  "oc-type-hash",
  "proptest",
+ "tempfile",
 ]
 
 [[package]]

@@ -88,7 +88,7 @@ where
     let [fd] = fds[..] else {
         panic!("expected one fd; fds={fds:?}");
     };
-    let producer = unsafe { Producer::join(Shmem::join(OwnedFd::from_raw_fd(fd))) };
+    let producer = unsafe { Producer::join(Shmem::join(OwnedFd::from_raw_fd(fd))) }.unwrap();
 
     Ok((Conn(stream), producer))
 }
@@ -367,7 +367,7 @@ impl Logon<'_> {
 
         // Join the queue before the client can write to it.
         let (shmem, fd) = broadcast_fixed::create::<T>(capacity, page);
-        let consumer = unsafe { Consumer::join(shmem) };
+        let consumer = unsafe { Consumer::join(shmem) }.unwrap();
 
         // Send one byte with the fd attached; the control buffer is on the
         // stack.
