@@ -1,8 +1,11 @@
+use std::alloc::{Allocator, Layout};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use oc_alloc::Page;
 use seqlock::SeqLock;
 
 use crate::encode::{Put, Take};
@@ -15,7 +18,7 @@ use crate::logger::Meta;
 /// straight through into the second half and read back contiguously. A frame
 /// larger than `capacity` is dropped.
 struct Ring {
-    buf: Box<[UnsafeCell<MaybeUninit<u8>>]>,
+    buf: Box<[UnsafeCell<MaybeUninit<u8>>], Page>,
     mask: usize,
     /// Only the producer writes this line.
     producer: Padded<ProducerLine>,
@@ -63,12 +66,21 @@ pub(crate) struct Producer {
 }
 
 impl Producer {
-    pub(crate) fn new(capacity: usize) -> (Self, Consumer) {
+    pub(crate) fn new(capacity: usize, page: Page) -> (Self, Consumer) {
         Self::assert_capacity(capacity);
+        let layout = Layout::array::<u8>(2 * capacity).unwrap();
+        let Ok(buf) = page.allocate(layout) else {
+            panic!("allocate failed; layout={layout:?}, page={page:?}");
+        };
         let ring = Arc::new(Ring {
-            buf: (0..2 * capacity)
-                .map(|_| UnsafeCell::new(MaybeUninit::new(0)))
-                .collect(),
+            // SAFETY: Allocated by `page` with `layout`, and
+            // `UnsafeCell<MaybeUninit<u8>>` holds any bytes.
+            buf: unsafe {
+                Box::from_raw_in(
+                    ptr::slice_from_raw_parts_mut(buf.as_ptr().cast(), 2 * capacity),
+                    page,
+                )
+            },
             mask: capacity - 1,
             producer: Padded(ProducerLine {
                 tail: AtomicUsize::new(0),
@@ -77,12 +89,9 @@ impl Producer {
             }),
             head: Padded(AtomicUsize::new(0)),
         });
-        // The zero fill becomes `calloc`, whose pages are mapped lazily; touch
-        // every page now so the hot path never takes a first-write fault.
-        for offset in (0..2 * capacity).step_by(4096) {
-            // SAFETY: In bounds, and writes the zero already there.
-            unsafe { ring.ptr().add(offset).write_volatile(MaybeUninit::new(0)) };
-        }
+        // Touch every page now so the hot path never takes a first-write fault.
+        // SAFETY: The storage is `2 * capacity` bytes.
+        unsafe { oc_alloc::prefault(ring.ptr().cast(), 2 * capacity) };
 
         (Self { ring: ring.clone(), tail: 0, head: 0 }, Consumer { ring, head: 0 })
     }

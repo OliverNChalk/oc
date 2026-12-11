@@ -10,15 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use oc_alloc::Page;
+
 use crate::logger::Anchor;
 use crate::{Consumer, Fields, Logger, Meta, ring};
 
 /// Behind one lock so a thread either registers before `assert_flush` stops
 /// the consumer, or sees zero capacity and panics.
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry { capacity: 0, rings: Vec::new() });
+static REGISTRY: Mutex<Registry> =
+    Mutex::new(Registry { capacity: 0, page: Page::Base, rings: Vec::new() });
 /// The consumer thread; yields how many rings were still open when it stopped.
 static CONSUMER: Mutex<Option<JoinHandle<usize>>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
+const NOT_RUNNING: &str = "oc_log::init has not been called, or assert_flush has";
 
 thread_local! {
     /// Hot slot: one TLS load and a null check per record. Null while the
@@ -31,20 +35,27 @@ thread_local! {
     static LOG_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Starts the consumer thread rendering to stdout.
+/// Starts the consumer thread rendering to stdout. Each thread's ring holds
+/// `capacity` bytes and maps `2 * capacity`, rounded up to whole `page` pages.
 ///
 /// Call once, before any thread logs. Threads inherit CPU affinity, so call
 /// this before pinning the calling thread.
-pub fn init(capacity: usize) {
-    init_with(capacity, std::io::stdout());
+pub fn init(capacity: usize, page: Page) {
+    init_with(capacity, page, std::io::stdout());
 }
 
 /// [`init`] with the output of your choosing.
-pub fn init_with(capacity: usize, mut out: impl Write + Send + 'static) {
+pub fn init_with(capacity: usize, page: Page, mut out: impl Write + Send + 'static) {
     ring::Producer::assert_capacity(capacity);
-    assert!(!STOP.load(Ordering::Relaxed), "oc_log::init called twice");
-    let previous = std::mem::replace(&mut REGISTRY.lock().unwrap().capacity, capacity);
-    assert_eq!(previous, 0, "oc_log::init called twice");
+    // Panics only after the guard drops, so the lock is never poisoned.
+    let mut registry = REGISTRY.lock().unwrap();
+    let fresh = registry.capacity == 0 && !STOP.load(Ordering::Relaxed);
+    if fresh {
+        registry.capacity = capacity;
+        registry.page = page;
+    }
+    drop(registry);
+    assert!(fresh, "oc_log::init called twice");
 
     let consumer = std::thread::Builder::new()
         .name("Log".to_string())
@@ -98,8 +109,11 @@ pub fn assert_flush() {
     let Some(consumer) = CONSUMER.lock().unwrap().take() else {
         panic!("oc_log::init has not been called");
     };
-    REGISTRY.lock().unwrap().capacity = 0;
+    // One critical section, so `init_with` sees the capacity or the stop.
+    let mut registry = REGISTRY.lock().unwrap();
+    registry.capacity = 0;
     STOP.store(true, Ordering::Release);
+    drop(registry);
     let live = consumer.join().unwrap();
     assert_eq!(live, 0, "oc_log::assert_flush with {live} threads still logging");
 }
@@ -116,10 +130,18 @@ pub fn init_thread() {
             return;
         }
 
+        // Allocates outside the lock, so a failure panics only this thread.
+        let Registry { capacity, page, .. } = *REGISTRY.lock().unwrap();
+        assert_ne!(capacity, 0, "{NOT_RUNNING}");
+        let (producer, consumer) = ring::Producer::new(capacity, page);
         let mut registry = REGISTRY.lock().unwrap();
-        assert_ne!(registry.capacity, 0, "oc_log::init has not been called, or assert_flush has");
-        let (producer, consumer) = ring::Producer::new(registry.capacity);
-        registry.rings.push(Consumer::new(consumer));
+        // `assert_flush` may have stopped the consumer in the meantime.
+        let running = registry.capacity != 0;
+        if running {
+            registry.rings.push(Consumer::new(consumer));
+        }
+        drop(registry);
+        assert!(running, "{NOT_RUNNING}");
         let producer = Box::into_raw(Box::new(producer));
         PRODUCER.set(producer);
         owner.set(Some(Owner(producer)));
@@ -163,6 +185,8 @@ fn cold<T: Fields>(meta: &'static Meta, fields: &T) {
 struct Registry {
     /// Ring size for new threads; zero before `init` and after `assert_flush`.
     capacity: usize,
+    /// Page size of new rings.
+    page: Page,
     /// Rings waiting to be picked up by the consumer thread.
     rings: Vec<Consumer>,
 }
@@ -206,7 +230,7 @@ mod tests {
         }
 
         let out = Arc::new(Mutex::new(Vec::new()));
-        init_with(1 << 16, Sink(out.clone()));
+        init_with(1 << 16, Page::Base, Sink(out.clone()));
         let threads: Vec<_> = (0..2u64)
             .map(|thread| {
                 std::thread::spawn(move || {

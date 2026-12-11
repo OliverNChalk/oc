@@ -45,7 +45,7 @@ pub(crate) fn main() {
     // Threads inherit affinity: spawn the global consumer pinned to its core,
     // then pin this thread to the producer core.
     assert!(core_affinity::set_for_current(CoreId { id: consumer_core }));
-    oc_log::init_with(1 << 20, File::create("/dev/null").unwrap());
+    oc_log::init_with(1 << 20, oc_alloc::Page::Base, File::create("/dev/null").unwrap());
     assert!(core_affinity::set_for_current(CoreId { id: args.cores[0] }));
     oc_log::init_thread();
 

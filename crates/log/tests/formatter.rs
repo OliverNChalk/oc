@@ -24,7 +24,7 @@ fn formatter_that_logs_panics() {
         move |info| panics.lock().unwrap().push(info.to_string())
     }));
 
-    oc_log::init_with(1 << 12, std::io::sink());
+    oc_log::init_with(1 << 12, oc_alloc::Page::Base, std::io::sink());
     oc_log::info!(value = %Chatty, "From main");
     // The Log thread is dead, so the join in `assert_flush` panics.
     assert!(std::panic::catch_unwind(oc_log::assert_flush).is_err());

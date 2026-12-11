@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) use minstant::Anchor;
 #[cfg(not(miri))]
 use minstant::Instant;
+use oc_alloc::Page;
 
 #[cfg(miri)]
 pub(crate) use self::clock::Anchor;
@@ -65,7 +66,7 @@ impl Logger {
     /// `capacity` is the ring size in bytes: a power of two of at most 1 GiB.
     #[must_use]
     pub fn new(capacity: usize) -> (Self, Consumer) {
-        let (producer, consumer) = ring::Producer::new(capacity);
+        let (producer, consumer) = ring::Producer::new(capacity, Page::Base);
 
         (Self { producer }, Consumer::new(consumer))
     }
