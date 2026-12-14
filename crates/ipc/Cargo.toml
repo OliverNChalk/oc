@@ -11,10 +11,11 @@ workspace = true
 [dependencies]
 nix = { workspace = true, features = ["event", "socket", "uio"] }
 oc-alloc.workspace = true
-oc-fixed-str.workspace = true
+oc-fixed-str = { workspace = true, features = ["zerocopy"] }
 oc-queue.workspace = true
 oc-shmem.workspace = true
 oc-type-hash.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

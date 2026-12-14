@@ -647,6 +647,7 @@ dependencies = [
  "oc-shmem",
  "oc-type-hash",
  "tempfile",
+ "zerocopy",
 ]
 
 [[package]]

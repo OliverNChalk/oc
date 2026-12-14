@@ -5,32 +5,76 @@ use std::str::FromStr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "type-hash", derive(oc_type_hash::TypeHash))]
-#[cfg_attr(feature = "zerocopy", derive(zerocopy::IntoBytes, zerocopy::Immutable))]
+#[cfg_attr(
+    feature = "zerocopy",
+    derive(zerocopy::TryFromBytes, zerocopy::IntoBytes, zerocopy::Immutable)
+)]
 #[repr(transparent)]
-pub struct FixedStr<const SIZE: usize>([u8; SIZE]);
+pub struct FixedStr<const SIZE: usize> {
+    #[cfg_attr(feature = "zerocopy", zerocopy(invariant(Self::valid(bytes.unaligned_as_ref()))))]
+    bytes: [u8; SIZE],
+}
 
 impl<const SIZE: usize> FixedStr<SIZE> {
     #[must_use]
     #[track_caller]
     pub const fn new(val: &str) -> Self {
-        let bytes = val.as_bytes();
-        assert!(bytes.len() <= SIZE, "String too long");
-
-        Self(Self::copy_bytes(val))
+        match Self::pad(val.as_bytes()) {
+            Ok(bytes) => Self { bytes },
+            Err(Error::TooLong) => panic!("String too long"),
+            Err(Error::NotAscii) => panic!("String not ASCII"),
+            Err(Error::Nul) => panic!("String has NUL"),
+        }
     }
 
-    const fn copy_bytes(val: &str) -> [u8; SIZE] {
-        let bytes = val.as_bytes();
+    /// # Safety
+    ///
+    /// - `bytes` must be ASCII with only null bytes after the first null byte.
+    #[must_use]
+    pub const unsafe fn from_bytes_unchecked(bytes: [u8; SIZE]) -> Self {
+        debug_assert!(Self::valid(&bytes), "Bytes not valid");
 
-        // TODO: Confirm this unrolls/memcpys.
-        let mut buf = [0; SIZE];
+        Self { bytes }
+    }
+
+    // Copies `val` and fills the rest with null bytes.
+    const fn pad(val: &[u8]) -> Result<[u8; SIZE], Error> {
+        if val.len() > SIZE {
+            return Err(Error::TooLong);
+        }
+
+        let mut bytes = [0; SIZE];
         let mut idx = 0;
-        while idx < bytes.len() {
-            buf[idx] = bytes[idx];
+        while idx < val.len() {
+            match val[idx] {
+                0x00 => return Err(Error::Nul),
+                0x80.. => return Err(Error::NotAscii),
+                byte => bytes[idx] = byte,
+            }
             idx += 1;
         }
 
-        buf
+        Ok(bytes)
+    }
+
+    // ASCII with only null bytes after the first null byte.
+    #[expect(clippy::needless_bitwise_bool, reason = "a lazy operator stops vectorization")]
+    const fn valid(bytes: &[u8; SIZE]) -> bool {
+        let mut high = 0;
+        let mut idx = 0;
+        while idx < SIZE {
+            high |= bytes[idx];
+            idx += 1;
+        }
+
+        let mut gap = false;
+        let mut idx = 1;
+        while idx < SIZE {
+            gap |= (bytes[idx - 1] == 0) & (bytes[idx] != 0);
+            idx += 1;
+        }
+
+        high < 0x80 && !gap
     }
 
     #[track_caller]
@@ -39,24 +83,31 @@ impl<const SIZE: usize> FixedStr<SIZE> {
         T: Display,
     {
         let mut buf = Cursor::new([0u8; SIZE]);
-        write!(&mut buf, "{val}").map_err(|_| TooLong).unwrap();
+        write!(&mut buf, "{val}")
+            .map_err(|_| Error::TooLong)
+            .unwrap();
+        let len = usize::try_from(buf.position()).unwrap();
 
-        Self(buf.into_inner())
+        Self { bytes: Self::pad(&buf.into_inner()[..len]).unwrap() }
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         // Find the first null byte (end of string). If no null byte exists,
         // the entire buffer is the string.
-        let end = self.0.iter().position(|byte| *byte == 0x00).unwrap_or(SIZE);
+        let end = self
+            .bytes
+            .iter()
+            .position(|byte| *byte == 0x00)
+            .unwrap_or(SIZE);
 
-        unsafe { str::from_utf8_unchecked(&self.0[..end]) }
+        unsafe { str::from_utf8_unchecked(&self.bytes[..end]) }
     }
 }
 
 impl<const SIZE: usize> Default for FixedStr<SIZE> {
     fn default() -> Self {
-        Self([0u8; SIZE])
+        Self { bytes: [0u8; SIZE] }
     }
 }
 
@@ -87,23 +138,27 @@ impl<const SIZE: usize> From<&Self> for FixedStr<SIZE> {
 }
 
 impl<const SIZE: usize> TryFrom<&str> for FixedStr<SIZE> {
-    type Error = TooLong;
+    type Error = Error;
 
-    fn try_from(value: &str) -> Result<Self, TooLong> {
-        if value.len() > SIZE {
-            return Err(TooLong);
-        }
-
-        Ok(Self::new(value))
+    fn try_from(value: &str) -> Result<Self, Error> {
+        Self::pad(value.as_bytes()).map(|bytes| Self { bytes })
     }
 }
 
 #[derive(Debug)]
-pub struct TooLong;
+pub enum Error {
+    TooLong,
+    NotAscii,
+    Nul,
+}
 
-impl Display for TooLong {
+impl Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Too long")
+        f.write_str(match self {
+            Self::TooLong => "Too long",
+            Self::NotAscii => "Not ASCII",
+            Self::Nul => "Has NUL",
+        })
     }
 }
 
@@ -120,7 +175,7 @@ impl<const SIZE: usize> PartialEq<&str> for FixedStr<SIZE> {
 }
 
 impl<const SIZE: usize> FromStr for FixedStr<SIZE> {
-    type Err = TooLong;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::try_from(s)
@@ -149,15 +204,19 @@ impl<'de, const SIZE: usize> serde::Deserialize<'de> for FixedStr<SIZE> {
             type Value = FixedStr<SIZE>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(formatter, "a string of at most {SIZE} bytes")
+                write!(formatter, "an ASCII string of at most {SIZE} bytes")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                FixedStr::try_from(value).map_err(|TooLong| {
-                    E::custom(format_args!("String too long; len={}, max={SIZE}", value.len()))
+                FixedStr::try_from(value).map_err(|err| match err {
+                    Error::TooLong => {
+                        E::custom(format_args!("String too long; len={}, max={SIZE}", value.len()))
+                    }
+                    Error::NotAscii => E::custom("String not ASCII"),
+                    Error::Nul => E::custom("String has NUL"),
                 })
             }
         }
@@ -212,9 +271,15 @@ mod tests {
     }
 
     #[test]
-    fn unicode_multibyte() {
-        let short = S8::new("\u{1f980}");
-        assert_eq!(&*short, "\u{1f980}");
+    #[should_panic(expected = "String not ASCII")]
+    fn not_ascii_panics() {
+        let _ = S8::new("\u{e9}");
+    }
+
+    #[test]
+    #[should_panic(expected = "String has NUL")]
+    fn nul_panics() {
+        let _ = S8::new("a\0b");
     }
 
     #[test]
@@ -255,6 +320,27 @@ mod tests {
         let _: S8 = serde_json::from_str(r#""123456789""#).unwrap();
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    #[should_panic(expected = "String not ASCII")]
+    fn deserialize_not_ascii() {
+        let _: S8 = serde_json::from_str(r#""\u00e9""#).unwrap();
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    #[should_panic(expected = "String has NUL")]
+    fn deserialize_nul() {
+        let _: S8 = serde_json::from_str(r#""a\u0000b""#).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Bytes not valid")]
+    fn from_bytes_unchecked_not_valid() {
+        let _ = unsafe { S8::from_bytes_unchecked(*b"a\0b\0\0\0\0\0") };
+    }
+
     #[test]
     fn from_display_fits() {
         let short = S8::from_display(&"hello");
@@ -267,6 +353,18 @@ mod tests {
         S8::from_display(&"hello world no fit");
     }
 
+    #[should_panic = "NotAscii"]
+    #[test]
+    fn from_display_not_ascii() {
+        S8::from_display(&"\u{e9}");
+    }
+
+    #[should_panic = "Nul"]
+    #[test]
+    fn from_display_nul() {
+        S8::from_display(&"a\0");
+    }
+
     #[test]
     fn try_from_fits() {
         let short = S8::try_from("hello").unwrap();
@@ -277,6 +375,16 @@ mod tests {
     #[test]
     fn try_from_overflows() {
         S8::try_from("hello world no fit").unwrap();
+    }
+
+    #[test]
+    fn try_from_not_ascii() {
+        assert!(matches!(S8::try_from("\u{e9}"), Err(Error::NotAscii)));
+    }
+
+    #[test]
+    fn try_from_nul() {
+        assert!(matches!(S8::try_from("a\0"), Err(Error::Nul)));
     }
 
     proptest! {
@@ -294,6 +402,42 @@ mod tests {
             let back: S8 = serde_json::from_str(&json).unwrap();
             assert_eq!(short, back);
             assert_eq!(&*back, input);
+        }
+
+        #[cfg(feature = "zerocopy")]
+        #[test]
+        fn zerocopy_roundtrip(input in "[a-zA-Z0-9]{0,8}") {
+            use zerocopy::{IntoBytes, TryFromBytes};
+
+            let short = S8::new(&input);
+            let back = S8::try_read_from_bytes(short.as_bytes()).unwrap();
+            assert_eq!(short, back);
+            assert_eq!(&*back, input);
+        }
+
+        #[cfg(feature = "zerocopy")]
+        #[test]
+        fn zerocopy_reads_only_valid(
+            text in prop::collection::vec(1u8..0x80, 0..=8),
+            fault in prop::option::of((0usize..8, any::<u8>())),
+        ) {
+            use zerocopy::TryFromBytes;
+
+            let mut bytes = [0; 8];
+            bytes[..text.len()].copy_from_slice(&text);
+            if let Some((idx, byte)) = fault {
+                bytes[idx] = byte;
+            }
+
+            let end = bytes.iter().position(|byte| *byte == 0x00).unwrap_or(8);
+            let read = S8::try_read_from_bytes(&bytes);
+            if bytes[..end].is_ascii() && bytes[end..] == [0; 8][end..] {
+                let text = str::from_utf8(&bytes[..end]).unwrap();
+                assert_eq!(read.unwrap(), S8::new(text));
+                assert_eq!(unsafe { S8::from_bytes_unchecked(bytes) }, S8::new(text));
+            } else {
+                assert!(read.is_err());
+            }
         }
 
         #[test]

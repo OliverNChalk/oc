@@ -25,6 +25,7 @@ use oc_fixed_str::FixedStr;
 use oc_queue::broadcast_fixed::{self, Consumer, JoinError, Producer};
 use oc_shmem::Shmem;
 use oc_type_hash::TypeHash;
+use zerocopy::TryFromBytes;
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -443,11 +444,9 @@ impl Server {
                                 Ok(len) if *read + len < LOGON_LEN => *read += len,
                                 Ok(_) => {
                                     let (hash, name) = logon.split_at(size_of::<u64>());
-                                    let name = name.split(|byte| *byte == 0).next().unwrap();
-                                    match str::from_utf8(name) {
+                                    match FixedStr::try_read_from_bytes(name) {
                                         Ok(name) => {
                                             let hash = u64::from_le_bytes(hash.try_into().unwrap());
-                                            let name = FixedStr::new(name);
 
                                             return Some(Event::Logon(Logon {
                                                 hash,
@@ -515,8 +514,8 @@ pub enum Reject {
     Full,
     /// No complete logon within [`Limits::logon_timeout`].
     LogonTimeout,
-    /// The logon was short or its name was not UTF-8, or the client left
-    /// before its logon.
+    /// The logon was short or its name was not ASCII padded with zeros, or the
+    /// client left before its logon.
     BadLogon,
 }
 
@@ -830,6 +829,42 @@ mod tests {
         let mut client = UnixStream::connect(&path).unwrap();
         client.write_all(&logon()[1..]).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(server.poll(WAIT), Some(Event::Rejected(Reject::BadLogon))));
+
+        // The server sent the reason and dropped the client.
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, [REPLY_BAD_LOGON]);
+    }
+
+    #[test]
+    fn bad_logon_name_not_padded() {
+        let (_dir, path) = socket();
+        let mut server = Server::bind(&path, LIMITS);
+
+        // A byte follows the first null byte of the name.
+        let mut logon = logon();
+        logon[LOGON_LEN - 1] = b'a';
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(&logon).unwrap();
+        assert!(matches!(server.poll(WAIT), Some(Event::Rejected(Reject::BadLogon))));
+
+        // The server sent the reason and dropped the client.
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, [REPLY_BAD_LOGON]);
+    }
+
+    #[test]
+    fn bad_logon_name_not_ascii() {
+        let (_dir, path) = socket();
+        let mut server = Server::bind(&path, LIMITS);
+
+        // The name is UTF-8 but not ASCII.
+        let mut logon = logon();
+        logon[size_of::<u64>()..][..2].copy_from_slice("\u{e9}".as_bytes());
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(&logon).unwrap();
         assert!(matches!(server.poll(WAIT), Some(Event::Rejected(Reject::BadLogon))));
 
         // The server sent the reason and dropped the client.
