@@ -21,6 +21,7 @@ impl AlignedU64 {
 impl Deref for AlignedU64 {
     type Target = AtomicU64;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }

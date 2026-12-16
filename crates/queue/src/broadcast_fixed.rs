@@ -335,6 +335,7 @@ where
     }
 
     /// Writes a value to the queue. Never blocks. May overwrite unread data.
+    #[inline]
     pub fn write(&mut self, value: &T) {
         self.stage(value);
         self.commit();
@@ -347,6 +348,7 @@ where
     ///
     /// If the staged values do not fit in the queue: the consumer could not
     /// read them.
+    #[inline]
     pub fn stage(&mut self, value: &T) {
         // Reserve the next slots before the first write to one of them.
         if self.local_write_counter == self.local_reserve_counter {
@@ -376,6 +378,7 @@ where
     }
 
     /// Makes all staged values visible to the consumer in one step.
+    #[inline]
     pub fn commit(&mut self) {
         self.local_commit_counter = self.local_write_counter;
         self.ring
@@ -387,6 +390,7 @@ where
     /// Drops all staged values; the consumer never reads them. Their slots stay
     /// reserved: the consumer can get [`ReadError::Lag`] as if they were
     /// written.
+    #[inline]
     pub const fn discard(&mut self) {
         self.local_write_counter = self.local_commit_counter;
     }
@@ -452,6 +456,7 @@ where
     }
 
     /// Attempts to read the next value from the queue.
+    #[inline]
     pub fn try_read(&mut self) -> Result<T, ReadError> {
         let header = self.ring.header();
         if self.local_read_counter == header.read_counter.load(Ordering::Acquire) {
@@ -552,6 +557,7 @@ pub enum ReadError {
 
 impl ReadError {
     #[must_use]
+    #[inline]
     pub const fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
