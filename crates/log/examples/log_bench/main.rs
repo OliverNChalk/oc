@@ -1,7 +1,7 @@
 //! Producer-side latency of `log!` as a distribution, with the consumer in
 //! several states, plus the clocks and a `println!`-shaped baseline.
 //!
-//! `cargo run --profile performance -p oc-log --example bench [filter]`
+//! `cargo run --profile performance --example log_bench [filter]`
 //!
 //! Needs rdtsc and core pinning, so it only builds on `x86_64` Linux, and not
 //! under Miri.

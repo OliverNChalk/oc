@@ -5,6 +5,12 @@
 //! the number of items it missed, and the consumer decides whether that is
 //! fatal.
 //!
+//! The producer can stage several items and commit them in one step: the
+//! consumer cannot read one of them before the commit. A staged item uses its
+//! slot at once, so staged items can lap the consumer, also in the middle of a
+//! batch that it reads. After [`ReadError::Lag`] the consumer continues at the
+//! start of a batch.
+//!
 //! After the producer is dropped and the consumer has no unread items,
 //! [`Consumer::try_read`] returns [`ReadError::Closed`].
 //!
@@ -40,8 +46,10 @@ where
 ///
 /// # Note
 ///
-/// The consumer's lag check triggers when it is `capacity` items behind, so
-/// at most `capacity - 1` unread items are readable.
+/// The producer reserves `capacity / 8` slots before it writes to them, so the
+/// consumer can get [`ReadError::Lag`] when it is more than
+/// `capacity - capacity / 8` items behind. Staged items count as written for
+/// this, also after [`Producer::discard`].
 ///
 /// All pages of the queue are prefaulted here, so the first lap of writes
 /// takes no page faults and a failed fault happens here.
@@ -193,6 +201,7 @@ fn check<T>(shmem: &Shmem) -> Result<usize, JoinError> {
 const unsafe fn init(base: NonNull<u8>, capacity: usize) {
     let header = Header {
         write_counter: AlignedU64::new(0),
+        read_counter: AlignedU64::new(0),
         closed: AtomicBool::new(false),
         capacity: AtomicU64::new(capacity as u64),
     };
@@ -202,8 +211,10 @@ const unsafe fn init(base: NonNull<u8>, capacity: usize) {
 #[derive(TypeHash)]
 #[repr(C)]
 struct Header {
-    /// Total number of items written (monotonically increasing).
+    /// Total number of items the producer reserved; a slot below it can change.
     write_counter: AlignedU64,
+    /// Total number of items the consumer can read; at most `write_counter`.
+    read_counter: AlignedU64,
     /// Set when the producer is dropped.
     closed: AtomicBool,
     /// Number of slots in the ring. Atomic: the other process can write it.
@@ -280,6 +291,10 @@ impl<T, S> Ring<T, S> {
         unsafe { self.header.as_ref() }
     }
 
+    const fn capacity(&self) -> u64 {
+        self.mask + 1
+    }
+
     const fn slot(&self, counter: u64) -> *mut MaybeUninit<T> {
         unsafe { self.slots.add((counter & self.mask) as usize) }
     }
@@ -292,6 +307,10 @@ where
     ring: Ring<T, S>,
     /// How many items have been written to slots.
     local_write_counter: u64,
+    /// How many items are reserved; at least `local_write_counter`.
+    local_reserve_counter: u64,
+    /// How many items the consumer can read.
+    local_commit_counter: u64,
 }
 
 impl<T, S> Producer<T, S>
@@ -304,29 +323,72 @@ where
     /// - The queue must have no other producer.
     unsafe fn attach(base: NonNull<u8>, capacity: usize, storage: S) -> Self {
         let ring = unsafe { Ring::attach(base, capacity, storage) };
-        let local_write_counter = ring.header().write_counter.load(Ordering::Acquire);
+        let local_reserve_counter = ring.header().write_counter.load(Ordering::Acquire);
+        let local_commit_counter = ring.header().read_counter.load(Ordering::Acquire);
 
-        Self { ring, local_write_counter }
+        Self {
+            ring,
+            local_write_counter: local_commit_counter,
+            local_reserve_counter,
+            local_commit_counter,
+        }
     }
 
     /// Writes a value to the queue. Never blocks. May overwrite unread data.
     pub fn write(&mut self, value: &T) {
+        self.stage(value);
+        self.commit();
+    }
+
+    /// Writes a value that the consumer cannot read before [`Self::commit`].
+    /// Never blocks. May overwrite unread data.
+    ///
+    /// # Panics
+    ///
+    /// If the staged values do not fit in the queue: the consumer could not
+    /// read them.
+    pub fn stage(&mut self, value: &T) {
+        // Reserve the next slots before the first write to one of them.
+        if self.local_write_counter == self.local_reserve_counter {
+            let reserve = self.local_reserve_counter + std::cmp::max(self.ring.capacity() / 8, 1);
+            assert!(
+                reserve - self.local_commit_counter <= self.ring.capacity(),
+                "staged items fill the queue; staged={}",
+                self.local_write_counter - self.local_commit_counter
+            );
+            self.local_reserve_counter = reserve;
+            self.ring
+                .header()
+                .write_counter
+                .store(reserve, Ordering::Release);
+
+            // Order the counter store before the slot writes.
+            fence(Ordering::Release);
+        }
+
         // Write the slot.
         unsafe {
             self.ring
                 .slot(self.local_write_counter)
                 .write(MaybeUninit::new(*value));
         }
-
-        // Make the item visible to the consumer.
         self.local_write_counter += 1;
+    }
+
+    /// Makes all staged values visible to the consumer in one step.
+    pub fn commit(&mut self) {
+        self.local_commit_counter = self.local_write_counter;
         self.ring
             .header()
-            .write_counter
+            .read_counter
             .store(self.local_write_counter, Ordering::Release);
+    }
 
-        // Order the counter store before the next slot write.
-        fence(Ordering::Release);
+    /// Drops all staged values; the consumer never reads them. Their slots stay
+    /// reserved: the consumer can get [`ReadError::Lag`] as if they were
+    /// written.
+    pub const fn discard(&mut self) {
+        self.local_write_counter = self.local_commit_counter;
     }
 }
 
@@ -384,7 +446,7 @@ where
     /// - The producer must write only valid `T`.
     unsafe fn attach(base: NonNull<u8>, capacity: usize, storage: S) -> Self {
         let ring = unsafe { Ring::attach(base, capacity, storage) };
-        let local_read_counter = ring.header().write_counter.load(Ordering::Acquire);
+        let local_read_counter = ring.header().read_counter.load(Ordering::Acquire);
 
         Self { ring, local_read_counter }
     }
@@ -392,13 +454,13 @@ where
     /// Attempts to read the next value from the queue.
     pub fn try_read(&mut self) -> Result<T, ReadError> {
         let header = self.ring.header();
-        if self.local_read_counter == header.write_counter.load(Ordering::Acquire) {
+        if self.local_read_counter == header.read_counter.load(Ordering::Acquire) {
             if !header.closed.load(Ordering::Acquire) {
                 return Err(ReadError::Empty);
             }
 
             // The producer may have written between the two loads.
-            if self.local_read_counter == header.write_counter.load(Ordering::Acquire) {
+            if self.local_read_counter == header.read_counter.load(Ordering::Acquire) {
                 return Err(ReadError::Closed);
             }
         }
@@ -409,12 +471,14 @@ where
         // Order the slot read before the counter load.
         fence(Ordering::Acquire);
 
-        // The producer overwrites this slot once it is `capacity` items ahead.
+        // The producer can overwrite this slot once it reserved the item
+        // `capacity` items ahead.
         let write_counter = header.write_counter.load(Ordering::Relaxed);
-        let unread = write_counter - self.local_read_counter;
-        if unread > self.ring.mask {
+        if write_counter - self.local_read_counter > self.ring.capacity() {
             // Discard all unread items.
-            self.local_read_counter = write_counter;
+            let read_counter = header.read_counter.load(Ordering::Acquire);
+            let unread = read_counter - self.local_read_counter;
+            self.local_read_counter = read_counter;
 
             return Err(ReadError::Lag(unread));
         }
@@ -505,6 +569,8 @@ impl Display for ReadError {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use proptest::prelude::*;
 
     use super::*;
@@ -565,19 +631,19 @@ mod tests {
     fn lag_boundary() {
         let (mut producer, mut consumer) = new::<u64>(4);
 
-        // 3 unread items in a capacity-4 ring are readable.
-        for i in 0..3u64 {
-            producer.write(&i);
-        }
-        for i in 0..3u64 {
-            assert_eq!(consumer.try_read().unwrap(), i);
-        }
-
-        // 4 unread items are not.
+        // 4 unread items in a capacity-4 ring are readable.
         for i in 0..4u64 {
             producer.write(&i);
         }
-        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(4))));
+        for i in 0..4u64 {
+            assert_eq!(consumer.try_read().unwrap(), i);
+        }
+
+        // 5 unread items are not.
+        for i in 0..5u64 {
+            producer.write(&i);
+        }
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(5))));
     }
 
     #[test]
@@ -652,6 +718,159 @@ mod tests {
                 assert_eq!(received, [0, 1, 2]);
             });
         }
+    }
+
+    #[test]
+    fn stage_hidden_before_commit() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        producer.stage(&1);
+        producer.stage(&2);
+        assert!(consumer.try_read().unwrap_err().is_empty());
+
+        producer.commit();
+        assert_eq!(consumer.try_read().unwrap(), 1);
+        assert_eq!(consumer.try_read().unwrap(), 2);
+        assert!(consumer.try_read().unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn stage_dropped_without_commit() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        producer.write(&1);
+        producer.stage(&2);
+        drop(producer);
+
+        assert_eq!(consumer.try_read().unwrap(), 1);
+        assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+    }
+
+    #[test]
+    fn stage_laps_unread() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        // 4 unread items in a capacity-4 ring are readable.
+        for i in 0..4u64 {
+            producer.write(&i);
+        }
+
+        // A staged item is in the slot of item 0.
+        producer.stage(&4);
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(4))));
+        assert!(consumer.try_read().unwrap_err().is_empty());
+
+        producer.commit();
+        assert_eq!(consumer.try_read().unwrap(), 4);
+    }
+
+    #[test]
+    fn stage_capacity() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        for i in 0..4u64 {
+            producer.stage(&i);
+        }
+        producer.commit();
+
+        for i in 0..4u64 {
+            assert_eq!(consumer.try_read().unwrap(), i);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "staged items fill the queue; staged=4")]
+    fn stage_above_capacity() {
+        let (mut producer, _consumer) = new::<u64>(4);
+
+        for i in 0..5u64 {
+            producer.stage(&i);
+        }
+    }
+
+    #[test]
+    fn stage_above_capacity_keeps_reserve() {
+        // A failed stage must leave the reserve as it was.
+        let (mut producer, mut consumer) = new::<u64>(4);
+        for i in 0..4u64 {
+            producer.stage(&i);
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| producer.stage(&4))).is_err());
+        producer.commit();
+
+        // The staged item is in the slot of item 0.
+        producer.stage(&99);
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(4))));
+    }
+
+    #[test]
+    fn discard_hides_staged() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        producer.stage(&1);
+        producer.stage(&2);
+        producer.discard();
+        producer.commit();
+        assert!(consumer.try_read().unwrap_err().is_empty());
+
+        producer.write(&3);
+        assert_eq!(consumer.try_read().unwrap(), 3);
+        assert!(consumer.try_read().unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn discard_keeps_lap() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+
+        for i in 0..4u64 {
+            producer.write(&i);
+        }
+
+        // The discarded item is in the slot of item 0.
+        producer.stage(&4);
+        producer.discard();
+        assert!(matches!(consumer.try_read(), Err(ReadError::Lag(4))));
+
+        producer.write(&5);
+        assert_eq!(consumer.try_read().unwrap(), 5);
+    }
+
+    #[test]
+    fn stage_with_concurrent_read() {
+        // Each batch holds its own length in each item.
+        const BATCHES: u64 = 100_000;
+        let (mut producer, mut consumer) = new::<u64>(1024);
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for batch in 0..BATCHES {
+                    let len = batch % 7 + 1;
+                    for _ in 0..len {
+                        producer.stage(&len);
+                    }
+                    producer.commit();
+                }
+            });
+
+            loop {
+                // The first item of a batch, or the end.
+                let len = match consumer.try_read() {
+                    Ok(len) => len,
+                    Err(ReadError::Empty | ReadError::Lag(_)) => continue,
+                    Err(ReadError::Closed) => break,
+                };
+
+                // The rest of the batch is readable now, or the producer lapped
+                // us.
+                for _ in 1..len {
+                    match consumer.try_read() {
+                        Ok(value) => assert_eq!(value, len),
+                        Err(ReadError::Lag(_)) => break,
+                        Err(err) => panic!("batch is not complete; err={err}"),
+                    }
+                }
+            }
+        });
     }
 
     #[test]
@@ -823,7 +1042,68 @@ mod tests {
         }
 
         #[test]
-        fn lag_counts_unread(read in 0..16u64, unread in 16..64u64) {
+        fn commit_shows_staged(batches in prop::collection::vec(1..16u64, 0..32)) {
+            let (mut producer, mut consumer) = new::<u64>(16);
+
+            let mut next = 0;
+            for len in batches {
+                for i in next..next + len {
+                    producer.stage(&i);
+                    assert!(consumer.try_read().unwrap_err().is_empty());
+                }
+                producer.commit();
+
+                for i in next..next + len {
+                    assert_eq!(consumer.try_read().unwrap(), i);
+                }
+                next += len;
+            }
+        }
+
+        #[test]
+        fn discard_shows_committed_only(
+            batches in prop::collection::vec((1..14u64, any::<bool>()), 0..32),
+        ) {
+            let (mut producer, mut consumer) = new::<u64>(16);
+
+            let mut next = 0;
+            for (len, commit) in batches {
+                for i in next..next + len {
+                    producer.stage(&i);
+                }
+                if !commit {
+                    producer.discard();
+                    assert!(consumer.try_read().unwrap_err().is_empty());
+                    continue;
+                }
+                producer.commit();
+
+                for i in next..next + len {
+                    assert_eq!(consumer.try_read().unwrap(), i);
+                }
+                next += len;
+            }
+        }
+
+        #[test]
+        fn unread_below_reserve_is_readable(read in 0..64u64, unread in 0..=14u64) {
+            let (mut producer, mut consumer) = new::<u64>(16);
+
+            for i in 0..read {
+                producer.write(&i);
+                assert_eq!(consumer.try_read().unwrap(), i);
+            }
+            for i in 0..unread {
+                producer.write(&i);
+            }
+
+            for i in 0..unread {
+                assert_eq!(consumer.try_read().unwrap(), i);
+            }
+        }
+
+        #[test]
+        fn lag_counts_unread(read in 0..16u64, unread in 17..64u64) {
             let (mut producer, mut consumer) = new::<u64>(16);
 
             for i in 0..read {
