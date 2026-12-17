@@ -40,7 +40,8 @@ pub unsafe trait TypeHash {
 /// Starts the hash of a type.
 #[must_use]
 pub const fn start(name: &str, size: usize, align: usize) -> u64 {
-    mix(mix(fnv1a(0xcbf2_9ce4_8422_2325, name.as_bytes()), size as u64), align as u64)
+    let endian = if cfg!(target_endian = "big") { 1 } else { 0 };
+    mix(mix(mix(fnv1a(0xcbf2_9ce4_8422_2325, name.as_bytes()), endian), size as u64), align as u64)
 }
 
 /// Mixes the text of the `repr` attributes into the hash of a type.
@@ -57,8 +58,17 @@ pub const fn field(hash: u64, name: &str, offset: usize, ty: u64) -> u64 {
 
 /// Mixes a variant into the hash of its enum.
 #[must_use]
-pub const fn variant(hash: u64, name: &str, discriminant: u128) -> u64 {
-    mix(mix(fnv1a(hash, name.as_bytes()), discriminant as u64), (discriminant >> 64) as u64)
+pub const fn variant(hash: u64, name: &str, discriminant: u128, fields: usize) -> u64 {
+    mix(
+        mix(mix(fnv1a(hash, name.as_bytes()), discriminant as u64), (discriminant >> 64) as u64),
+        fields as u64,
+    )
+}
+
+/// Mixes a field of an enum variant into the hash of its enum.
+#[must_use]
+pub const fn variant_field(hash: u64, name: &str, ty: u64) -> u64 {
+    mix(fnv1a(hash, name.as_bytes()), ty)
 }
 
 /// Mixes `val` into `hash`.

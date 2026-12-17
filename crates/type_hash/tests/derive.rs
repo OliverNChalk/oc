@@ -105,3 +105,145 @@ fn tag_width() {
 fn wide_discriminant() {
     assert_ne!(low_bits::Tag::HASH, high_bits::Tag::HASH);
 }
+
+#[test]
+#[allow(dead_code)]
+fn data_enum_variants() {
+    mod base {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Ping,
+            Fill(u32, u64),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod same {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Ping,
+            Fill(u32, u64),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod reordered {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Fill(u32, u64),
+            Ping,
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod swapped_tuple {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Ping,
+            Fill(u64, u32),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod renamed_field {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Ping,
+            Fill(u32, u64),
+            Order { px: f64, qty: u64 },
+        }
+    }
+    mod retyped_field {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Ping,
+            Fill(i32, u64),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod explicit_disc {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u64)]
+        pub enum Event {
+            Ping = 1,
+            Fill(u32, u64),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod repr_c {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(C, u64)]
+        pub enum Event {
+            Ping,
+            Fill(u32, u64),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod repr_c_only {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(C)]
+        pub enum Event {
+            Ping,
+            Fill(u32, u64),
+            Order { price: f64, qty: u64 },
+        }
+    }
+    mod self_disc_a {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u16)]
+        pub enum Event {
+            Data(u8) = Self::START,
+            Stop,
+        }
+
+        impl Event {
+            const START: u16 = 3;
+        }
+    }
+    mod self_disc_b {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(u16)]
+        pub enum Event {
+            Data(u8) = Self::START,
+            Stop,
+        }
+
+        impl Event {
+            const START: u16 = 4;
+        }
+    }
+
+    assert_eq!(base::Event::HASH, same::Event::HASH);
+    assert_ne!(base::Event::HASH, reordered::Event::HASH);
+    assert_ne!(base::Event::HASH, swapped_tuple::Event::HASH);
+    assert_ne!(base::Event::HASH, renamed_field::Event::HASH);
+    assert_ne!(base::Event::HASH, retyped_field::Event::HASH);
+    assert_ne!(base::Event::HASH, explicit_disc::Event::HASH);
+    assert_ne!(base::Event::HASH, repr_c::Event::HASH);
+    assert_ne!(repr_c::Event::HASH, repr_c_only::Event::HASH);
+    assert_ne!(self_disc_a::Event::HASH, self_disc_b::Event::HASH);
+}
