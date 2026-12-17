@@ -247,3 +247,48 @@ fn data_enum_variants() {
     assert_ne!(repr_c::Event::HASH, repr_c_only::Event::HASH);
     assert_ne!(self_disc_a::Event::HASH, self_disc_b::Event::HASH);
 }
+
+#[cfg(feature = "zerocopy")]
+#[test]
+fn zerocopy_byteorder() {
+    mod le {
+        use oc_type_hash::TypeHash;
+        use zerocopy::little_endian::{U16, U32, U64};
+
+        #[derive(TypeHash)]
+        #[repr(C)]
+        pub struct Header {
+            pub seq: U64,
+            pub len: U32,
+            pub tag: U16,
+        }
+    }
+    mod be {
+        use oc_type_hash::TypeHash;
+        use zerocopy::big_endian::{U16, U32, U64};
+
+        #[derive(TypeHash)]
+        #[repr(C)]
+        pub struct Header {
+            pub seq: U64,
+            pub len: U32,
+            pub tag: U16,
+        }
+    }
+    mod native {
+        use oc_type_hash::TypeHash;
+
+        #[derive(TypeHash)]
+        #[repr(C)]
+        pub struct Header {
+            pub seq: u64,
+            pub len: u32,
+            pub tag: u16,
+        }
+    }
+
+    assert_ne!(le::Header::HASH, be::Header::HASH);
+    assert_ne!(le::Header::HASH, native::Header::HASH);
+    assert_ne!(zerocopy::little_endian::U64::HASH, zerocopy::big_endian::U64::HASH);
+    assert_ne!(zerocopy::little_endian::U64::HASH, u64::HASH);
+}

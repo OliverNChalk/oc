@@ -698,6 +698,7 @@ name = "oc-type-hash"
 version = "0.1.0"
 dependencies = [
  "oc-type-hash-derive",
+ "zerocopy",
 ]
 
 [[package]]

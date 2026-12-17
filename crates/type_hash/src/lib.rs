@@ -98,6 +98,30 @@ macro_rules! primitive {
 
 primitive!(bool, f32, f64, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, AtomicBool, AtomicU64);
 
+#[cfg(feature = "zerocopy")]
+primitive!(
+    zerocopy::little_endian::F32,
+    zerocopy::little_endian::F64,
+    zerocopy::little_endian::I16,
+    zerocopy::little_endian::I32,
+    zerocopy::little_endian::I64,
+    zerocopy::little_endian::I128,
+    zerocopy::little_endian::U16,
+    zerocopy::little_endian::U32,
+    zerocopy::little_endian::U64,
+    zerocopy::little_endian::U128,
+    zerocopy::big_endian::F32,
+    zerocopy::big_endian::F64,
+    zerocopy::big_endian::I16,
+    zerocopy::big_endian::I32,
+    zerocopy::big_endian::I64,
+    zerocopy::big_endian::I128,
+    zerocopy::big_endian::U16,
+    zerocopy::big_endian::U32,
+    zerocopy::big_endian::U64,
+    zerocopy::big_endian::U128
+);
+
 unsafe impl<T, const LEN: usize> TypeHash for [T; LEN]
 where
     T: TypeHash,
