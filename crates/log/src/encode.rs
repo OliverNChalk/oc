@@ -1,38 +1,40 @@
+use std::fmt::Write as _;
 use std::mem::MaybeUninit;
 
 use self::sealed::Sealed;
 
 /// A value copied into the ring as raw bytes on the hot path and rendered on
-/// the consumer thread as a JSON string.
+/// the consumer thread as a JSON value.
 ///
 /// Sealed: implemented only for `str`, `String` and references to them,
-/// which `%` and `?` cannot copy. Everything else logs through `%` or `?`.
+/// which `%`, `?` and `@` cannot copy. Everything else logs through one of
+/// them.
 ///
 /// `decode` must consume exactly the bytes `encode` wrote for the same value
 /// and read nothing past them: the next field's bytes follow directly and may
 /// be uninitialised padding.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a string, so cannot be logged as a plain value",
-    note = "log `Copy` values with `%v` (Display) or `?v` (Debug)"
+    note = "log `Copy` values with `%v` (Display), `?v` (Debug) or `@v` (JSON)"
 )]
 pub trait Encode: Sealed {
     fn len(&self) -> usize;
     /// `out.len() == self.len()`.
     fn encode(&self, out: &mut [MaybeUninit<u8>]);
     /// Consumes this value's bytes from the front of `bytes` and writes its
-    /// text, unescaped, to `out`.
+    /// JSON value to `out`.
     ///
     /// # Safety
     ///
     /// `bytes` starts with bytes written by `encode` for a value of this type.
-    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut impl std::fmt::Write);
+    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut String);
 }
 
 /// The field tuple of one record.
 pub trait Fields: Sealed {
     fn len(&self) -> usize;
     fn encode(&self, out: &mut [MaybeUninit<u8>]);
-    /// Renders `,"name":"value"` per field, consuming all of `bytes`.
+    /// Renders `,"name":value` per field, consuming all of `bytes`.
     ///
     /// # Safety
     ///
@@ -72,9 +74,11 @@ macro_rules! deferred {
                 out.put(self.0);
             }
 
-            unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut impl std::fmt::Write) {
+            unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut String) {
+                out.push('"');
                 // SAFETY: Per the trait contract.
-                write!(out, $fmt, unsafe { bytes.take::<T>() }).unwrap();
+                write!(Escape(out), $fmt, unsafe { bytes.take::<T>() }).unwrap();
+                out.push('"');
             }
         }
     };
@@ -82,6 +86,50 @@ macro_rules! deferred {
 
 deferred!(Display, "{}");
 deferred!(Debug, "{:?}");
+
+/// `@v` in the macros: as [`Display`], rendered with `Serialize` as a JSON
+/// value of any type. A `Serialize` error renders as the string
+/// `MALFORMED: <error>`.
+pub struct Json<T>(pub T);
+
+impl<T> Sealed for Json<T> where T: Copy + serde::Serialize + Send + 'static {}
+
+impl<T> Encode for Json<T>
+where
+    T: Copy + serde::Serialize + Send + 'static,
+{
+    #[inline]
+    fn len(&self) -> usize {
+        size_of::<T>()
+    }
+
+    #[inline]
+    fn encode(&self, out: &mut [MaybeUninit<u8>]) {
+        out.put(self.0);
+    }
+
+    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut String) {
+        // SAFETY: Per the trait contract.
+        let val = unsafe { bytes.take::<T>() };
+        let start = out.len();
+        // SAFETY: `serde_json` writes only whole `str`s, and a space for a line
+        // break keeps UTF-8.
+        let json = unsafe { out.as_mut_vec() };
+        let res = serde_json::to_writer(&mut *json, &val);
+        // Raw JSON keeps its line breaks.
+        for byte in &mut json[start..] {
+            if matches!(byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+        if let Err(err) = res {
+            out.truncate(start);
+            out.push('"');
+            write!(Escape(out), "MALFORMED: {err}").unwrap();
+            out.push('"');
+        }
+    }
+}
 
 /// Escapes text written through it into the body of a JSON string.
 pub(crate) struct Escape<'a>(pub(crate) &'a mut String);
@@ -181,11 +229,10 @@ macro_rules! tuple {
                     // Names are identifiers, so need no escaping.
                     out.push_str(",\"");
                     out.push_str(names[$i]);
-                    out.push_str("\":\"");
+                    out.push_str("\":");
                     // SAFETY: `encode` wrote the fields in this order and each
                     // `decode` consumes exactly its own bytes.
-                    unsafe { $T::decode(&mut bytes, &mut Escape(out)) };
-                    out.push('"');
+                    unsafe { $T::decode(&mut bytes, out) };
                 )+
                 assert!(bytes.is_empty());
             }
@@ -217,14 +264,18 @@ impl Encode for str {
         val.write_copy_of_slice(self.as_bytes());
     }
 
-    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut impl std::fmt::Write) {
+    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut String) {
         // SAFETY: Per the trait contract.
         let len = unsafe { bytes.take::<u32>() } as usize;
         let (val, rest) = bytes.split_at(len);
         *bytes = rest;
         // SAFETY: `encode` wrote `len` bytes of a `str` after the length.
         let val = unsafe { val.assume_init_ref() };
-        out.write_str(Self::from_utf8(val).unwrap()).unwrap();
+        out.push('"');
+        Escape(out)
+            .write_str(Self::from_utf8(val).unwrap())
+            .unwrap();
+        out.push('"');
     }
 }
 
@@ -241,7 +292,7 @@ impl Encode for String {
         self.as_str().encode(out);
     }
 
-    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut impl std::fmt::Write) {
+    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut String) {
         // SAFETY: Per the trait contract.
         unsafe { str::decode(bytes, out) };
     }
@@ -260,7 +311,7 @@ impl<T: Encode + ?Sized> Encode for &T {
         T::encode(self, out);
     }
 
-    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut impl std::fmt::Write) {
+    unsafe fn decode(bytes: &mut &[MaybeUninit<u8>], out: &mut String) {
         // SAFETY: Per the trait contract.
         unsafe { T::decode(bytes, out) };
     }

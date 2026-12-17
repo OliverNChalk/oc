@@ -4,18 +4,18 @@
 //! Call [`init`] once and log from any thread through a per-thread ring.
 //!
 //! Fields use tracing's event syntax, message last: `k = v`, `k = %v`,
-//! `k = ?v` and the shorthands `k`, `%k`, `?k`. Plain values are strings (see
-//! [`Encode`]); `%` and `?` copy any `Copy` value and render it on the
-//! consumer with `Display` or `Debug`. That impl must not log. There are no
-//! format strings, spans or targets.
+//! `k = ?v`, `k = @v` and the shorthands `k`, `%k`, `?k`, `@k`. Plain values
+//! are strings (see [`Encode`]); `%`, `?` and `@` copy any `Copy` value and
+//! render it on the consumer with `Display`, `Debug` or `Serialize`. That impl
+//! must not log, panic or block. There are no format strings, spans or targets.
 //!
 //! Each record is one line,
-//! `{"ts":"<RFC 3339>","level":"info","msg":"..","k":"v",..}`, with every
-//! field value a string.
+//! `{"ts":"<RFC 3339>","level":"info","msg":"..","k":"v",..}`. A `@` value is
+//! JSON of any type; every other field value is a string.
 
 #[doc(hidden)]
 pub use crate::encode::Fields;
-pub use crate::encode::{Debug, Display, Encode};
+pub use crate::encode::{Debug, Display, Encode, Json};
 pub use crate::logger::Level;
 #[doc(hidden)]
 pub use crate::logger::Meta;

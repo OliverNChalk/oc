@@ -661,6 +661,8 @@ dependencies = [
  "minstant",
  "oc-alloc",
  "seqlock",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

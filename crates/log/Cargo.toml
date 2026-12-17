@@ -13,8 +13,12 @@ humantime = "2.4.0"
 minstant = "0.1.7"
 oc-alloc.workspace = true
 seqlock = "0.2.0"
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 clap = { workspace = true, features = ["derive"] }
 core_affinity.workspace = true
 libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }

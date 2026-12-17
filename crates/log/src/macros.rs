@@ -31,6 +31,11 @@ macro_rules! log {
             $($($rest)*)?)
     };
     (@ $sink:tt $level:expr, [$($key:ident)*] [$($value:expr,)*]
+        $k:ident = @$v:expr $(, $($rest:tt)*)?) => {
+        $crate::log!(@ $sink $level, [$($key)* $k] [$($value,)* $crate::Json($v),]
+            $($($rest)*)?)
+    };
+    (@ $sink:tt $level:expr, [$($key:ident)*] [$($value:expr,)*]
         $k:ident = $v:expr $(, $($rest:tt)*)?) => {
         $crate::log!(@ $sink $level, [$($key)* $k] [$($value,)* $v,] $($($rest)*)?)
     };
@@ -42,6 +47,11 @@ macro_rules! log {
     (@ $sink:tt $level:expr, [$($key:ident)*] [$($value:expr,)*]
         ?$k:ident $(, $($rest:tt)*)?) => {
         $crate::log!(@ $sink $level, [$($key)* $k] [$($value,)* $crate::Debug($k),]
+            $($($rest)*)?)
+    };
+    (@ $sink:tt $level:expr, [$($key:ident)*] [$($value:expr,)*]
+        @$k:ident $(, $($rest:tt)*)?) => {
+        $crate::log!(@ $sink $level, [$($key)* $k] [$($value,)* $crate::Json($k),]
             $($($rest)*)?)
     };
     (@ $sink:tt $level:expr, [$($key:ident)*] [$($value:expr,)*]
@@ -143,5 +153,72 @@ mod tests {
         out.clear();
         consumer.drain(&Anchor::new(), &mut out);
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn renders_json() {
+        #[derive(serde::Serialize)]
+        struct Config {
+            name: &'static str,
+            cores: &'static [usize],
+            limit: Option<u32>,
+        }
+
+        static CONFIG: Config = Config { name: "a\"b", cores: &[1, 2], limit: None };
+
+        let (mut logger, mut consumer) = Logger::new(1024);
+        let config = &CONFIG;
+        info!(logger: logger, @config, n = @7u64, some = @Some(true), lit = @"x", "Config loaded");
+
+        let mut out = String::new();
+        consumer.drain(&Anchor::new(), &mut out);
+        assert_eq!(
+            Consumer::strip_ts(out.trim_end()),
+            r#""level":"info","msg":"Config loaded","config":{"name":"a\"b","cores":[1,2],"limit":null},"n":7,"some":true,"lit":"x"}"#
+        );
+    }
+
+    #[test]
+    fn json_is_one_line() {
+        // A `RawValue` keeps the line breaks of its source.
+        let raw: &'static serde_json::value::RawValue =
+            serde_json::from_str("[\n1,\r\n2\n]").unwrap();
+
+        let (mut logger, mut consumer) = Logger::new(1024);
+        info!(logger: logger, "First");
+        info!(logger: logger, @raw, "Raw");
+
+        let mut out = String::new();
+        consumer.drain(&Anchor::new(), &mut out);
+        let lines: Vec<_> = out.lines().map(Consumer::strip_ts).collect();
+        assert_eq!(
+            lines,
+            [r#""level":"info","msg":"First"}"#, r#""level":"info","msg":"Raw","raw":[ 1,  2 ]}"#]
+        );
+    }
+
+    #[test]
+    fn json_error_is_the_value() {
+        #[derive(Clone, Copy)]
+        struct Fails;
+
+        impl serde::Serialize for Fails {
+            fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom("no \"json\""))
+            }
+        }
+
+        let (mut logger, mut consumer) = Logger::new(1024);
+        info!(logger: logger, bad = @(1u8, Fails), n = @1u8, "Bad");
+
+        let mut out = String::new();
+        consumer.drain(&Anchor::new(), &mut out);
+        assert_eq!(
+            Consumer::strip_ts(out.trim_end()),
+            r#""level":"info","msg":"Bad","bad":"MALFORMED: no \"json\"","n":1}"#
+        );
     }
 }
