@@ -9,7 +9,8 @@
 //! For 64, 128 and 256 byte messages it reports:
 //!
 //! - One-thread throughput: mean cost of `write`, of a message in a batch of 16
-//!   (`stage`, then one `commit`), and of `try_read`.
+//!   (`stage`, then one `commit`), of `try_read`, and of `try_drain_synced` in
+//!   groups of 16 after a single `sync` per block.
 //! - Two-thread throughput: the producer sends with no gap, by `write` or in
 //!   batches of 16, while the consumer reads. Mean cost of a message for the
 //!   producer, run time for each message the consumer received, and the share
@@ -28,6 +29,7 @@
 #![expect(clippy::print_stdout, reason = "the report goes to stdout")]
 
 use std::hint::black_box;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -41,10 +43,11 @@ const BLOCK: usize = CAPACITY / 2;
 const GROUP: usize = 16;
 const ROUNDS: usize = 5;
 /// Throughput rows, in the order of [`Results::throughput`].
-const THROUGHPUT: [&str; 9] = [
+const THROUGHPUT: [&str; 10] = [
     "one-thread write",
     "one-thread batch16",
     "one-thread read",
+    "one-thread drain16",
     "two-thread write",
     "  received",
     "  lost %",
@@ -140,11 +143,11 @@ fn measure<const N: usize>(consumer_cpu: usize, ticks_per_ns: f64) -> Results {
     let gap_sparse = (20_000.0 * ticks_per_ns) as u64;
     let gap_burst = (100_000.0 * ticks_per_ns) as u64;
 
-    let mut throughput = [0.0; 9];
+    let mut throughput = [0.0; 10];
     let mut samples = [const { Vec::new() }; 6];
     for _ in 0..ROUNDS {
         let (write, read) = one_thread::<N>(4000, Mode::Write);
-        let (batch, _) = one_thread::<N>(4000, Mode::Batch);
+        let (batch, drain) = one_thread::<N>(4000, Mode::Batch);
         let (write_send, write_recv, write_lost) =
             two_thread_no_gap::<N>(consumer_cpu, 4000, Mode::Write);
         let (batch_send, batch_recv, batch_lost) =
@@ -153,6 +156,7 @@ fn measure<const N: usize>(consumer_cpu: usize, ticks_per_ns: f64) -> Results {
             write / ticks_per_ns,
             batch / ticks_per_ns,
             read / ticks_per_ns,
+            drain / ticks_per_ns,
             write_send / ticks_per_ns,
             write_recv / ticks_per_ns,
             write_lost,
@@ -186,7 +190,7 @@ fn measure<const N: usize>(consumer_cpu: usize, ticks_per_ns: f64) -> Results {
 struct Results {
     bytes: usize,
     /// Mean of each throughput row: ns, or percent for the lost rows.
-    throughput: [f64; 9],
+    throughput: [f64; 10],
     /// Sorted samples of each latency test, in ticks.
     samples: [Vec<u64>; 6],
 }
@@ -211,9 +215,24 @@ fn one_thread<const N: usize>(blocks: usize, mode: Mode) -> (f64, f64) {
         let start = now();
         send(&mut producer, &source, mode);
         let mid = now();
-        for msg in &source {
-            let got = consumer.try_read().unwrap();
-            assert_eq!(black_box(&got).seq, msg.seq);
+        match mode {
+            Mode::Write => {
+                for msg in &source {
+                    let got = consumer.try_read().unwrap();
+                    assert_eq!(black_box(&got).seq, msg.seq);
+                }
+            }
+            Mode::Batch => {
+                let mut out = [MaybeUninit::uninit(); GROUP];
+                consumer.sync();
+                for group in source.chunks(GROUP) {
+                    let got = consumer.try_drain_synced(&mut out).unwrap();
+                    assert_eq!(got.len(), group.len());
+                    for (got, msg) in black_box(got).iter().zip(group) {
+                        assert_eq!(got.seq, msg.seq);
+                    }
+                }
+            }
         }
         let end = now();
 

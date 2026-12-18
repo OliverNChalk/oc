@@ -1,9 +1,13 @@
 //! Fixed-size single-producer single-consumer broadcast queue.
 //!
-//! The producer writes freely without backpressure. If the consumer falls
-//! behind and is lapped, [`Consumer::try_read`] returns [`ReadError::Lag`] with
-//! the number of items it missed, and the consumer decides whether that is
-//! fatal.
+//! [`Consumer::try_read`] and [`Consumer::try_drain`] call [`Consumer::sync`]
+//! before each read. For a bounded pass, call `sync` once, then use
+//! [`Consumer::try_read_synced`] or [`Consumer::try_drain_synced`] until
+//! [`ReadError::Empty`]. All reads share a cursor.
+//!
+//! The producer writes without backpressure. If it laps the consumer, a
+//! read returns [`ReadError::Lag`] with the number of unread items skipped
+//! through the latest commit, including commits after the snapshot.
 //!
 //! The producer can stage several items and commit them in one step: the
 //! consumer cannot read one of them before the commit. A staged item uses its
@@ -12,7 +16,10 @@
 //! start of a batch.
 //!
 //! After the producer is dropped and the consumer has no unread items,
-//! [`Consumer::try_read`] returns [`ReadError::Closed`].
+//! reads return [`ReadError::Closed`].
+//!
+//! Slot copies can race with overwrites. The check after the copy detects
+//! laps, but a data race is undefined behavior in Rust.
 //!
 //! [`new`] makes a queue for two threads. [`create`] makes a queue in shared
 //! memory for two processes.
@@ -436,6 +443,8 @@ where
 {
     ring: Ring<T, S>,
     local_read_counter: u64,
+    /// Committed counter captured by the last [`Self::sync`].
+    snapshot: u64,
 }
 
 impl<T, S> Consumer<T, S>
@@ -452,49 +461,120 @@ where
         let ring = unsafe { Ring::attach(base, capacity, storage) };
         let local_read_counter = ring.header().read_counter.load(Ordering::Acquire);
 
-        Self { ring, local_read_counter }
+        Self { ring, local_read_counter, snapshot: local_read_counter }
     }
 
-    /// Attempts to read the next value from the queue.
+    /// Snapshots the committed end; keeps unread items.
+    #[inline]
+    pub fn sync(&mut self) {
+        self.snapshot = self.ring.header().read_counter.load(Ordering::Acquire);
+    }
+
+    /// Equivalent to [`Self::sync`] followed by [`Self::try_read_synced`].
     #[inline]
     pub fn try_read(&mut self) -> Result<T, ReadError> {
-        let header = self.ring.header();
-        if self.local_read_counter == header.read_counter.load(Ordering::Acquire) {
-            if !header.closed.load(Ordering::Acquire) {
-                return Err(ReadError::Empty);
-            }
+        self.sync();
 
-            // The producer may have written between the two loads.
-            if self.local_read_counter == header.read_counter.load(Ordering::Acquire) {
+        self.try_read_synced()
+    }
+
+    /// Reads one item within the last snapshot. See [`Self::try_drain_synced`].
+    #[inline]
+    pub fn try_read_synced(&mut self) -> Result<T, ReadError> {
+        self.available()?;
+        let value = unsafe { self.ring.slot(self.local_read_counter).read_volatile() };
+        self.advance(1)?;
+
+        Ok(unsafe { value.assume_init() })
+    }
+
+    /// Equivalent to [`Self::sync`] followed by [`Self::try_drain_synced`].
+    #[inline]
+    pub fn try_drain<'a>(&mut self, out: &'a mut [MaybeUninit<T>]) -> Result<&'a [T], ReadError> {
+        self.sync();
+
+        self.try_drain_synced(out)
+    }
+
+    /// Copies up to `out.len()` items from the last [`Self::sync`].
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Empty`] before the first sync or at the snapshot boundary.
+    /// [`ReadError::Closed`] after the last commit is drained and the producer
+    /// is gone. [`ReadError::Lag`] discards the entire copy and advances past
+    /// all committed items. Sync again to read later commits.
+    ///
+    /// # Panics
+    ///
+    /// If `out` is empty.
+    #[inline]
+    pub fn try_drain_synced<'a>(
+        &mut self,
+        out: &'a mut [MaybeUninit<T>],
+    ) -> Result<&'a [T], ReadError> {
+        assert!(!out.is_empty(), "empty drain buffer");
+        let count = std::cmp::min(out.len(), self.available()?);
+
+        let index = (self.local_read_counter & self.ring.mask) as usize;
+        let first = std::cmp::min(count, self.ring.capacity() as usize - index);
+        unsafe {
+            self.ring
+                .slots
+                .add(index)
+                .copy_to_nonoverlapping(out.as_mut_ptr(), first);
+            if first < count {
+                self.ring
+                    .slots
+                    .copy_to_nonoverlapping(out.as_mut_ptr().add(first), count - first);
+            }
+        }
+        self.advance(count)?;
+
+        Ok(unsafe { out[..count].assume_init_ref() })
+    }
+
+    #[inline]
+    fn available(&mut self) -> Result<usize, ReadError> {
+        let unread = self.snapshot - self.local_read_counter;
+        if unread == 0 {
+            let header = self.ring.header();
+            // A final commit can follow the snapshot and precede the close.
+            if header.closed.load(Ordering::Acquire)
+                && header.read_counter.load(Ordering::Acquire) == self.local_read_counter
+            {
                 return Err(ReadError::Closed);
             }
+
+            return Err(ReadError::Empty);
+        }
+        if unread > self.ring.capacity() {
+            return Err(self.lag());
         }
 
-        // Read the slot; the producer may be overwriting it.
-        let value = unsafe { self.ring.slot(self.local_read_counter).read_volatile() };
+        Ok(unread as usize)
+    }
 
-        // Order the slot read before the counter load.
+    #[inline]
+    fn advance(&mut self, count: usize) -> Result<(), ReadError> {
+        // Order the slot copy before the reservation check.
         fence(Ordering::Acquire);
-
-        // The producer can overwrite this slot once it reserved the item
-        // `capacity` items ahead.
-        let write_counter = header.write_counter.load(Ordering::Relaxed);
-        if write_counter - self.local_read_counter > self.ring.capacity() {
-            // Discard all unread items.
-            let read_counter = header.read_counter.load(Ordering::Acquire);
-            let unread = read_counter - self.local_read_counter;
-            self.local_read_counter = read_counter;
-
-            return Err(ReadError::Lag(unread));
+        let reserved = self.ring.header().write_counter.load(Ordering::Relaxed);
+        if reserved - self.local_read_counter > self.ring.capacity() {
+            return Err(self.lag());
         }
 
-        // Value is safe to assume init.
-        let value = unsafe { value.assume_init() };
+        self.local_read_counter += count as u64;
 
-        // Advance our read counter.
-        self.local_read_counter += 1;
+        Ok(())
+    }
 
-        Ok(value)
+    fn lag(&mut self) -> ReadError {
+        self.sync();
+        let missed = self.snapshot - self.local_read_counter;
+        self.local_read_counter = self.snapshot;
+
+        ReadError::Lag(missed)
     }
 }
 
@@ -544,10 +624,10 @@ impl Display for JoinError {
     }
 }
 
-/// An error occurring during [`Consumer::try_read`].
+/// An error from a consumer read.
 #[derive(Debug)]
 pub enum ReadError {
-    /// There is no new data in the queue.
+    /// No items remain in the snapshot.
     Empty,
     /// The producer has lapped the consumer, which missed this many items.
     Lag(u64),
@@ -619,6 +699,138 @@ mod tests {
         let (_producer, mut consumer) = new::<u64>(4);
 
         assert!(consumer.try_read().unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn reads_refresh_the_snapshot() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+        let mut out = [MaybeUninit::uninit(); 1];
+
+        producer.write(&1);
+        assert!(consumer.try_read_synced().unwrap_err().is_empty());
+        assert_eq!(consumer.try_read().unwrap(), 1);
+
+        producer.write(&2);
+        producer.write(&3);
+        assert!(consumer.try_drain_synced(&mut out).unwrap_err().is_empty());
+        assert_eq!(consumer.try_drain(&mut out).unwrap(), [2]);
+        assert_eq!(consumer.try_read_synced().unwrap(), 3);
+    }
+
+    #[test]
+    fn reads_refresh_a_partially_consumed_snapshot() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+        let mut out = [MaybeUninit::uninit(); 1];
+
+        producer.write(&1);
+        producer.write(&2);
+        consumer.sync();
+        assert_eq!(consumer.try_read_synced().unwrap(), 1);
+
+        producer.write(&3);
+        producer.write(&4);
+        assert_eq!(consumer.try_read().unwrap(), 2);
+        assert_eq!(consumer.try_read_synced().unwrap(), 3);
+
+        producer.write(&5);
+        assert_eq!(consumer.try_drain(&mut out).unwrap(), [4]);
+        assert_eq!(consumer.try_read_synced().unwrap(), 5);
+    }
+
+    #[test]
+    fn drain_snapshot() {
+        let (mut producer, mut consumer) = new::<u64>(8);
+        let mut out = [MaybeUninit::uninit(); 2];
+
+        for i in 0..4 {
+            producer.write(&i);
+        }
+        consumer.sync();
+        producer.write(&4);
+        drop(producer);
+
+        assert_eq!(consumer.try_read_synced().unwrap(), 0);
+        assert_eq!(consumer.try_drain_synced(&mut out).unwrap(), [1, 2]);
+        assert_eq!(consumer.try_drain_synced(&mut out).unwrap(), [3]);
+        assert!(consumer.try_drain_synced(&mut out).unwrap_err().is_empty());
+        assert!(consumer.try_read_synced().unwrap_err().is_empty());
+
+        consumer.sync();
+        assert_eq!(consumer.try_drain_synced(&mut out).unwrap(), [4]);
+        assert!(matches!(consumer.try_drain_synced(&mut out), Err(ReadError::Closed)));
+    }
+
+    #[test]
+    fn sync_keeps_unread_items() {
+        let (mut producer, mut consumer) = new::<u32>(4);
+
+        producer.write(&1);
+        consumer.sync();
+        producer.write(&2);
+        consumer.sync();
+
+        let mut out = [MaybeUninit::uninit(); 4];
+        assert_eq!(consumer.try_drain_synced(&mut out).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn drain_with_concurrent_writes() {
+        const TOTAL: u64 = 100_000;
+        let (mut producer, mut consumer) = new::<[u64; 30]>(64);
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for seq in 0..TOTAL {
+                    producer.write(&[seq; 30]);
+                }
+            });
+
+            let mut next = 0;
+            let mut out = [MaybeUninit::uninit(); 13];
+            loop {
+                match consumer.try_drain_synced(&mut out) {
+                    Ok(items) => {
+                        for item in items {
+                            assert_eq!(*item, [next; 30]);
+                            next += 1;
+                        }
+                    }
+                    Err(ReadError::Empty) => consumer.sync(),
+                    Err(ReadError::Lag(missed)) => next += missed,
+                    Err(ReadError::Closed) => break,
+                }
+            }
+
+            assert_eq!(next, TOTAL);
+        });
+    }
+
+    #[test]
+    fn drain_lag_after_sync() {
+        let (mut producer, mut consumer) = new::<u64>(4);
+        let mut out = [MaybeUninit::uninit(); 8];
+
+        for i in 0..4 {
+            producer.write(&i);
+        }
+        consumer.sync();
+        producer.write(&4);
+
+        // Only the first slot of the snapshot was overwritten.
+        assert!(matches!(consumer.try_drain_synced(&mut out), Err(ReadError::Lag(5))));
+
+        producer.write(&5);
+        assert!(consumer.try_drain_synced(&mut out).unwrap_err().is_empty());
+        consumer.sync();
+        assert_eq!(consumer.try_drain_synced(&mut out).unwrap(), [5]);
+    }
+
+    #[test]
+    #[should_panic(expected = "empty drain buffer")]
+    fn drain_without_space() {
+        let (_producer, mut consumer) = new::<u64>(4);
+
+        consumer.try_drain(&mut []).unwrap();
     }
 
     #[test]
@@ -1019,6 +1231,31 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn drain_wraps(
+            batches in prop::collection::vec(1..=8usize, 1..32),
+            chunk in 1..=12usize,
+        ) {
+            let (mut producer, mut consumer) = new::<[u8; 3]>(8);
+            let mut out = vec![MaybeUninit::uninit(); chunk];
+
+            let mut next = 0;
+            for len in batches {
+                let batch: Vec<_> = (next..next + len).map(|i| [i as u8; 3]).collect();
+                for item in &batch {
+                    producer.stage(item);
+                }
+                producer.commit();
+                consumer.sync();
+
+                for expected in batch.chunks(chunk) {
+                    assert_eq!(consumer.try_drain_synced(&mut out).unwrap(), expected);
+                }
+                assert!(consumer.try_drain_synced(&mut out).unwrap_err().is_empty());
+                next += len;
+            }
+        }
+
         #[test]
         fn max_capacity_is_largest(len in size_of::<Header>() + 16..1 << 32) {
             let capacity = max_capacity::<u64>(len);
