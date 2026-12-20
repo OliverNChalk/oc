@@ -7,7 +7,13 @@ use std::ptr::{self, NonNull};
 /// As an allocator, it maps anonymous memory in pages of this size. Each
 /// allocation is rounded up to whole pages, so use it only for a few large
 /// allocations.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    expect(clippy::unsafe_derive_deserialize, reason = "unit enum has no validity invariants")
+)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Page {
     /// The base page of the system: 4 KiB on `x86_64`, 16 KiB on Apple
     /// Silicon.
@@ -152,5 +158,23 @@ mod tests {
         let layout = Layout::from_size_align(8, 4 * 1024 * 1024).unwrap();
 
         assert!(Page::Mib2.allocate(layout).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_roundtrip() {
+        let cases = [
+            (Page::Base, r#""base""#),
+            #[cfg(target_os = "linux")]
+            (Page::Mib2, r#""mib2""#),
+            #[cfg(target_os = "linux")]
+            (Page::Gib1, r#""gib1""#),
+        ];
+
+        for (page, expected) in cases {
+            assert_eq!(serde_json::to_string(&page).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<Page>(expected).unwrap(), page);
+        }
+        assert!(serde_json::from_str::<Page>(r#""unknown""#).is_err());
     }
 }
