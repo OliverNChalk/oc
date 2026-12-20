@@ -79,6 +79,8 @@
               treefmtEval.${system}.config.build.wrapper
             ];
             nativeBuildInputs = mkNativeBuildInputs pkgs;
+            # Keep `cargo fmt` on the same nightly rustfmt binary that `treefmt` uses.
+            RUSTFMT = "${treefmtEval.${system}.config.programs.rustfmt.package}/bin/rustfmt";
           };
         }
       );
