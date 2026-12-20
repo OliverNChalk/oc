@@ -34,3 +34,14 @@ pub(crate) fn create(len: usize, page: Page) -> OwnedFd {
 
     fd
 }
+
+/// Alias of [`create`] on macOS (no sealing support).
+pub(crate) fn create_unsealed(len: usize, page: Page) -> OwnedFd {
+    create(len, page)
+}
+
+/// No-op on macOS (development only; POSIX shm fds have no sealing or
+/// `/proc/self/fd` reopen).
+pub(crate) const fn into_readonly_fd(fd: OwnedFd) -> OwnedFd {
+    fd
+}

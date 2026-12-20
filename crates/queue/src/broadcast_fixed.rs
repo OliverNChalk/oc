@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use oc_alloc::Page;
-use oc_shmem::Shmem;
+use oc_shmem::ShmemRw;
 use oc_type_hash::TypeHash;
 
 use crate::shared::AlignedU64;
@@ -104,14 +104,14 @@ where
 /// - If `T` is zero-sized.
 /// - If the alignment of `T` is above 4 KiB.
 #[must_use]
-pub fn create<T>(capacity: usize, page: Page) -> (Shmem, OwnedFd)
+pub fn create<T>(capacity: usize, page: Page) -> (ShmemRw, OwnedFd)
 where
     T: Copy,
 {
     let (layout, _) = layout::<T>(capacity);
     // The smallest page, and so the lowest alignment of a mapping, is 4 KiB.
     assert!(layout.align() <= 4096, "alignment is above 4 KiB; align={}", layout.align());
-    let (shmem, fd) = Shmem::create(layout.size(), page);
+    let (shmem, fd) = ShmemRw::create(layout.size(), page);
     unsafe { init(shmem.as_ptr(), capacity) };
 
     (shmem, fd)
@@ -177,7 +177,7 @@ const fn try_layout<T>(capacity: usize) -> Option<(Layout, usize)> {
 /// Checks that the header in `shmem` gives a queue of `T` that fits in
 /// `shmem`, and returns its capacity. Reads the capacity once: the other
 /// process can change it.
-fn check<T>(shmem: &Shmem) -> Result<usize, JoinError> {
+fn check<T>(shmem: &ShmemRw) -> Result<usize, JoinError> {
     let len = shmem.len();
     if len < size_of::<Header>() {
         return Err(JoinError::Short { need: size_of::<Header>(), len });
@@ -403,7 +403,7 @@ where
     }
 }
 
-impl<T> Producer<T, Shmem>
+impl<T> Producer<T, ShmemRw>
 where
     T: Copy,
 {
@@ -421,7 +421,7 @@ where
     ///   stays in `shmem`.
     /// - The queue must have had no producer before: the drop of a producer
     ///   closes the queue for good.
-    pub unsafe fn join(shmem: Shmem) -> Result<Self, JoinError> {
+    pub unsafe fn join(shmem: ShmemRw) -> Result<Self, JoinError> {
         let capacity = check::<T>(&shmem)?;
 
         Ok(unsafe { Self::attach(shmem.as_ptr(), capacity, shmem) })
@@ -578,7 +578,7 @@ where
     }
 }
 
-impl<T> Consumer<T, Shmem>
+impl<T> Consumer<T, ShmemRw>
 where
     T: Copy,
 {
@@ -596,7 +596,7 @@ where
     ///   stays in `shmem`.
     /// - The producer must use the capacity that this consumer joins with, and
     ///   write only valid `T`.
-    pub unsafe fn join(shmem: Shmem) -> Result<Self, JoinError> {
+    pub unsafe fn join(shmem: ShmemRw) -> Result<Self, JoinError> {
         let capacity = check::<T>(&shmem)?;
 
         Ok(unsafe { Self::attach(shmem.as_ptr(), capacity, shmem) })
@@ -1095,7 +1095,7 @@ mod tests {
     fn shmem_round_trip() {
         let (shmem, fd) = create::<u64>(4, Page::Base);
         let mut consumer = unsafe { Consumer::<u64, _>::join(shmem) }.unwrap();
-        let mut producer = unsafe { Producer::<u64, _>::join(Shmem::join(fd).unwrap()) }.unwrap();
+        let mut producer = unsafe { Producer::<u64, _>::join(ShmemRw::join(fd).unwrap()) }.unwrap();
 
         for i in 0..20u64 {
             producer.write(&i);
@@ -1133,7 +1133,7 @@ mod tests {
         let mut producer = unsafe { Producer::<u64, _>::join(shmem) }.unwrap();
 
         producer.write(&1);
-        let mut consumer = unsafe { Consumer::<u64, _>::join(Shmem::join(fd).unwrap()) }.unwrap();
+        let mut consumer = unsafe { Consumer::<u64, _>::join(ShmemRw::join(fd).unwrap()) }.unwrap();
         assert!(consumer.try_read().unwrap_err().is_empty());
 
         producer.write(&2);
@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     /// Returns a queue of `u64` in shared memory whose header gives `capacity`.
-    fn with_capacity(capacity: u64) -> Shmem {
+    fn with_capacity(capacity: u64) -> ShmemRw {
         let (shmem, _fd) = create::<u64>(4, Page::Base);
         unsafe { shmem.as_ptr().cast::<Header>().as_ref() }
             .capacity
@@ -1164,7 +1164,7 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         file.set_len(100).unwrap();
 
-        let res = unsafe { Consumer::<u64, _>::join(Shmem::join(&file).unwrap()) };
+        let res = unsafe { Consumer::<u64, _>::join(ShmemRw::join(&file).unwrap()) };
 
         assert_eq!(res.err(), Some(JoinError::Short { need: size_of::<Header>(), len: 100 }));
     }
@@ -1176,7 +1176,7 @@ mod tests {
         for len in [need, need - 1] {
             let file = tempfile::tempfile().unwrap();
             file.set_len(len as u64).unwrap();
-            let shmem = Shmem::join(&file).unwrap();
+            let shmem = ShmemRw::join(&file).unwrap();
             unsafe { shmem.as_ptr().cast::<Header>().as_ref() }
                 .capacity
                 .store(4, Ordering::Relaxed);

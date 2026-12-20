@@ -675,6 +675,7 @@ dependencies = [
  "oc-type-hash",
  "proptest",
  "tempfile",
+ "zerocopy",
 ]
 
 [[package]]

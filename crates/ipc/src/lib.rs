@@ -23,7 +23,7 @@ use nix::sys::socket::{MsgFlags, recv};
 use oc_alloc::Page;
 use oc_fixed_str::FixedStr;
 use oc_queue::broadcast_fixed::{self, Consumer, JoinError, Producer};
-use oc_shmem::Shmem;
+use oc_shmem::ShmemRw;
 use oc_type_hash::TypeHash;
 use zerocopy::TryFromBytes;
 
@@ -66,7 +66,7 @@ const REPLY_NAME_IN_USE: u8 = 5;
 pub unsafe fn connect<T>(
     path: &Path,
     name: FixedStr<NAME_LEN>,
-) -> Result<(Conn, Producer<T, Shmem>), Error>
+) -> Result<(Conn, Producer<T, ShmemRw>), Error>
 where
     T: Copy + TypeHash,
 {
@@ -81,7 +81,7 @@ where
 unsafe fn logon<T>(
     mut stream: UnixStream,
     name: FixedStr<NAME_LEN>,
-) -> Result<(Conn, Producer<T, Shmem>), Error>
+) -> Result<(Conn, Producer<T, ShmemRw>), Error>
 where
     T: Copy + TypeHash,
 {
@@ -179,7 +179,7 @@ where
         REPLY_NAME_IN_USE => return Err(Error::NameInUse),
         code => return Err(Error::BadReply(code)),
     }
-    let shmem = Shmem::join(fds.pop().unwrap()).map_err(Error::BadMap)?;
+    let shmem = ShmemRw::join(fds.pop().unwrap()).map_err(Error::BadMap)?;
     let producer = unsafe { Producer::join(shmem) }.map_err(Error::BadQueue)?;
 
     Ok((Conn(stream), producer))
@@ -559,7 +559,7 @@ impl Logon<'_> {
     /// - The client must be a [`connect`] of this crate.
     /// - `T` must hold no pointer or reference: one from the client is not
     ///   valid here.
-    pub unsafe fn serve<T>(self, capacity: usize, page: Page) -> io::Result<Consumer<T, Shmem>>
+    pub unsafe fn serve<T>(self, capacity: usize, page: Page) -> io::Result<Consumer<T, ShmemRw>>
     where
         T: Copy + TypeHash,
     {
@@ -1116,7 +1116,7 @@ mod tests {
     fn bad_fds() {
         let (_dir, path) = socket();
         let listener = UnixListener::bind(&path).unwrap();
-        let owned: Vec<OwnedFd> = (0..8).map(|_| Shmem::create(1, Page::Base).1).collect();
+        let owned: Vec<OwnedFd> = (0..8).map(|_| ShmemRw::create(1, Page::Base).1).collect();
         let raw: Vec<RawFd> = owned.iter().map(AsRawFd::as_raw_fd).collect();
 
         for fds in [&[][..], &raw[..2], &raw[..]] {
@@ -1133,7 +1133,7 @@ mod tests {
     fn reject_with_fd() {
         let (_dir, path) = socket();
         let listener = UnixListener::bind(&path).unwrap();
-        let (_, fd) = Shmem::create(1, Page::Base);
+        let (_, fd) = ShmemRw::create(1, Page::Base);
 
         std::thread::scope(|scope| {
             let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
@@ -1175,7 +1175,7 @@ mod tests {
         let (_dir, path) = socket();
         let listener = UnixListener::bind(&path).unwrap();
         // A zeroed region has capacity 0.
-        let (_, fd) = Shmem::create(1, Page::Base);
+        let (_, fd) = ShmemRw::create(1, Page::Base);
 
         std::thread::scope(|scope| {
             let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
