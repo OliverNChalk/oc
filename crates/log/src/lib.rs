@@ -24,7 +24,7 @@ pub use crate::logger::Meta;
 pub use crate::logger::{Consumer, Logger};
 #[doc(hidden)]
 pub use crate::thread::log;
-pub use crate::thread::{assert_flush, init, init_thread, init_with};
+pub use crate::thread::{assert_flush, flush, init, init_on_panic, init_thread, init_with};
 
 mod encode;
 mod logger;

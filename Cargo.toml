@@ -53,6 +53,7 @@ mach2 = "0.7.0"
 nix = "0.32.0"
 oc-alloc = { path = "crates/alloc" }
 oc-fixed-str = { path = "crates/fixed_str" }
+oc-log = { path = "crates/log" }
 oc-queue = { path = "crates/queue" }
 oc-shmem = { path = "crates/shmem" }
 oc-type-hash = { path = "crates/type_hash" }

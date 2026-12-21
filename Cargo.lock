@@ -619,15 +619,6 @@ name = "oc-clock"
 version = "0.1.0"
 
 [[package]]
-name = "oc-exit"
-version = "0.1.0"
-dependencies = [
- "libc",
- "mach2",
- "nix",
-]
-
-[[package]]
 name = "oc-fixed-str"
 version = "0.1.0"
 dependencies = [
@@ -686,6 +677,18 @@ version = "0.1.0"
 dependencies = [
  "oc-alloc",
  "proptest",
+]
+
+[[package]]
+name = "oc-runtime"
+version = "0.1.0"
+dependencies = [
+ "core_affinity",
+ "libc",
+ "mach2",
+ "nix",
+ "oc-alloc",
+ "oc-log",
 ]
 
 [[package]]

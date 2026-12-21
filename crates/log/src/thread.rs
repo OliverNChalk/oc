@@ -38,11 +38,25 @@ thread_local! {
 /// Call once, before any thread logs. Threads inherit CPU affinity, so call
 /// this before pinning the calling thread.
 pub fn init(capacity: usize, page: Page) {
-    init_with(capacity, page, std::io::stdout());
+    init_on_panic(capacity, page, || {});
+}
+
+/// [`init`] with a callback invoked if the consumer thread unwinds.
+pub fn init_on_panic(capacity: usize, page: Page, on_panic: impl FnOnce() + Send + 'static) {
+    init_inner(capacity, page, std::io::stdout(), on_panic);
 }
 
 /// [`init`] with the output of your choosing.
-pub fn init_with(capacity: usize, page: Page, mut out: impl Write + Send + 'static) {
+pub fn init_with(capacity: usize, page: Page, out: impl Write + Send + 'static) {
+    init_inner(capacity, page, out, || {});
+}
+
+fn init_inner(
+    capacity: usize,
+    page: Page,
+    mut out: impl Write + Send + 'static,
+    on_panic: impl FnOnce() + Send + 'static,
+) {
     ring::Producer::assert_capacity(capacity);
     // Panics only after the guard drops, so the lock is never poisoned.
     let mut registry = REGISTRY.lock().unwrap();
@@ -56,6 +70,7 @@ pub fn init_with(capacity: usize, page: Page, mut out: impl Write + Send + 'stat
     let consumer = std::thread::Builder::new()
         .name("Log".to_string())
         .spawn(move || {
+            let _guard = PanicGuard(Some(on_panic));
             LOG_THREAD.set(true);
             let mut consumers: Vec<Consumer> = Vec::new();
             let mut text = String::new();
@@ -77,21 +92,27 @@ pub fn init_with(capacity: usize, page: Page, mut out: impl Write + Send + 'stat
                     !closed
                 });
 
-                if !text.is_empty() {
+                let drained = !text.is_empty();
+                if drained {
                     had_logs = true;
                     out.write_all(text.as_bytes()).unwrap();
                     out.flush().unwrap();
                     text.clear();
-                } else if stop {
-                    // Closed rings have been drained and dropped; whatever is
-                    // left belongs to threads that are still running.
-                    return consumers.len();
-                } else {
-                    std::thread::sleep(match had_logs {
-                        true => Duration::from_millis(1),
-                        false => Duration::from_millis(20),
-                    });
-                    had_logs = false;
+                }
+                match (stop, drained) {
+                    (true, _) => {
+                        // Closed rings have been drained and dropped; whatever
+                        // is left belongs to threads that are still running.
+                        return consumers.len();
+                    }
+                    (false, true) => {}
+                    (false, false) => {
+                        std::thread::sleep(match had_logs {
+                            true => Duration::from_millis(1),
+                            false => Duration::from_millis(20),
+                        });
+                        had_logs = false;
+                    }
                 }
             }
         })
@@ -99,17 +120,29 @@ pub fn init_with(capacity: usize, page: Page, mut out: impl Write + Send + 'stat
     *CONSUMER.lock().unwrap() = Some(consumer);
 }
 
-/// Closes this thread's ring, flushes every ring, and stops the consumer.
+/// Closes this thread's ring, drains every ring once, and stops the consumer.
 ///
-/// Panics if another thread still has a ring open, since anything it logs
-/// from now on could never be delivered. Logging after this panics.
-pub fn assert_flush() {
+/// Returns how many other threads still had a ring open when the consumer
+/// stopped, or `Err` if the consumer thread panicked. Logging afterwards panics
+/// on threads without an open ring (including the caller); records from threads
+/// that still hold an open ring are no longer consumed.
+pub fn flush() -> std::thread::Result<usize> {
     OWNER.with(|owner| drop(owner.take()));
     let Some(consumer) = CONSUMER.lock().unwrap().take() else {
         panic!("oc_log::init has not been called");
     };
     REGISTRY.lock().unwrap().state = State::Stopped;
-    let live = consumer.join().unwrap();
+
+    consumer.join()
+}
+
+/// Closes this thread's ring, flushes every ring, and stops the consumer.
+///
+/// Panics if the consumer panicked or another thread still has a ring open,
+/// since anything it logs from now on could never be delivered. Logging after
+/// this succeeds panics.
+pub fn assert_flush() {
+    let live = flush().unwrap();
     assert_eq!(live, 0, "oc_log::assert_flush with {live} threads still logging");
 }
 
@@ -159,11 +192,16 @@ pub fn log<T: Fields>(meta: &'static Meta, fields: &T) {
     PRODUCER.set(producer);
 }
 
-/// An uninitialised thread gets a ring and retries. Otherwise this is a
-/// reentrant record or the thread is exiting, and the record is dropped.
+/// An uninitialised thread gets a ring and retries, unless it is already
+/// panicking. Otherwise this is a reentrant record, a panicking thread without
+/// a ring, or an exiting thread, and the record is dropped.
 #[cold]
 #[inline(never)]
 fn cold<T: Fields>(meta: &'static Meta, fields: &T) {
+    if std::thread::panicking() {
+        return;
+    }
+
     let fresh = OWNER
         .try_with(|owner| {
             let existing = owner.take();
@@ -205,6 +243,17 @@ impl Drop for Owner {
         // SAFETY: Created by `Box::into_raw` in `init_thread` and never freed
         // elsewhere; the hot slot no longer refers to it.
         unsafe { Box::from_raw(self.0) }.close();
+    }
+}
+
+/// Invokes its callback if the `Log` consumer thread unwinds.
+struct PanicGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for PanicGuard<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0.take().unwrap())();
+        }
     }
 }
 

@@ -10,12 +10,12 @@ We do a little vibecoding, this tracks stability & code quality of each crate:
 | ------------------ | --------- | ------- |
 | `alloc`            | `low`     | `low`   |
 | `clock`            | `low`     | `low`   |
-| `exit`             | `low`     | `low`   |
 | `fixed_str`        | `low`     | `med`   |
 | `ipc`              | `low`     | `low`   |
 | `log`              | `low`     | `low`   |
 | `queue`            | `low`     | `low`   |
 | `ring`             | `low`     | `low`   |
+| `runtime`          | `low`     | `low`   |
 | `shmem`            | `low`     | `low`   |
 | `type_hash`        | `low`     | `low`   |
 | `type_hash_derive` | `low`     | `low`   |

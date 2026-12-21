@@ -31,6 +31,10 @@ pub(crate) struct Watch {
 impl Watch {
     /// Requests a notification for the port of each thread.
     ///
+    /// Single-use per thread: [`Drop`] destroys `notify` without cancelling
+    /// outstanding dead-name requests, so re-watching a live thread would see a
+    /// stale request.
+    ///
     /// The caller checks `is_finished` for each thread before and after this
     /// call. A thread that exited before can share its port name with a later
     /// thread, and a second request on one name panics. A thread that exits

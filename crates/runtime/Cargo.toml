@@ -1,5 +1,5 @@
 [package]
-name = "oc-exit"
+name = "oc-runtime"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -9,12 +9,15 @@ license.workspace = true
 workspace = true
 
 [[test]]
-name = "exit"
+name = "runtime"
 harness = false
 
 [dependencies]
+core_affinity.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["poll", "signal"] }
+oc-alloc.workspace = true
+oc-log.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2.workspace = true
