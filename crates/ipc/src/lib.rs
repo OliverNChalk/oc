@@ -1,16 +1,16 @@
-//! Queues between processes over a Unix socket. Linux, and macOS for
-//! development.
+//! Shared-memory endpoints between processes over a Unix socket. Linux, and
+//! macOS for development.
 //!
-//! A client [`connect`]s and sends the hash of the queue it wants and its
-//! name. The [`Server`] replies with one byte: 0 with the fd of a queue it
-//! makes in shared memory, or the reason it rejects the client. A closed
-//! connection ends the session.
+//! A client calls [`connect`] with a [`Join`] descriptor and its name, sending
+//! the descriptor's [`Join::HASH`] and name. The [`Server`] replies with one
+//! byte: 0 with an fd supplied by [`Logon::accept`] via an [`Offer`], or the
+//! reason it rejects the client. A closed connection ends the session.
 //!
 //! The server holds its clients in a table of fixed size and reports each
 //! change as an [`Event`]. On Linux, it does not allocate after
 //! [`Server::bind`].
 
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -20,11 +20,9 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::socket::{MsgFlags, recv};
-use oc_alloc::Page;
 use oc_fixed_str::FixedStr;
-use oc_queue::broadcast_fixed::{self, Consumer, JoinError, Producer};
-use oc_shmem::ShmemRw;
-use oc_type_hash::TypeHash;
+use oc_shmem::Mapping;
+pub use oc_shmem::{Join, Offer};
 use zerocopy::TryFromBytes;
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
@@ -33,7 +31,7 @@ mod os;
 
 /// Longest client name in bytes.
 pub const NAME_LEN: usize = 32;
-/// The queue hash, then the name padded with zeros.
+/// The endpoint hash, then the name padded with zeros.
 const LOGON_LEN: usize = size_of::<u64>() + NAME_LEN;
 /// Longest wait of a client for the server during the logon.
 const TIMEOUT: Duration = Duration::from_millis(50);
@@ -46,49 +44,54 @@ const REPLY_BAD_LOGON: u8 = 3;
 const REPLY_UNKNOWN_QUEUE: u8 = 4;
 const REPLY_NAME_IN_USE: u8 = 5;
 
-/// Connects to the server at `path` as `name` and joins the queue it makes.
+/// Connects to the server at `path` as `name` and joins the endpoint described
+/// by `join`.
 ///
 /// # Errors
 ///
-/// - [`Error::Io`] if there is no server at `path`, or if the accept queue of
-///   the server is full (`EAGAIN` on Linux).
-/// - [`Error::ReplyTimeout`] if the reply does not come within 50 ms. This time
-///   includes the wait for the server's next poll and its `serve`.
-/// - The reason if the server rejects the client, or [`Error::Closed`] if it
-///   gives none.
-/// - [`Error::BadReply`], [`Error::BadFds`], [`Error::BadMap`] or
-///   [`Error::BadQueue`] if the server breaks the protocol.
+/// - [`ConnectError::Io`] if there is no server at `path`, or if the accept
+///   queue of the server is full (`EAGAIN` on Linux).
+/// - [`ConnectError::ReplyTimeout`] if the reply does not come within 50 ms.
+///   This time includes the wait for the server's next poll and its
+///   [`Logon::accept`].
+/// - The reason if the server rejects the client, or [`ConnectError::Closed`]
+///   if it gives none.
+/// - [`ConnectError::BadReply`], [`ConnectError::BadFds`],
+///   [`ConnectError::BadMap`] or [`ConnectError::BadQueue`] if the server
+///   breaks the protocol.
 ///
 /// # Safety
 ///
-/// - The server must be a [`Server`] of this crate.
-/// - `T` must hold no pointer or reference: it is not valid in the server.
-pub unsafe fn connect<T>(
+/// - The server must be a [`Server`] of this crate offering a matching
+///   [`Offer`].
+/// - Any safety preconditions of `J::join` (such as no cross-process pointers
+///   or references in transferred items) must hold.
+pub unsafe fn connect<J>(
     path: &Path,
     name: FixedStr<NAME_LEN>,
-) -> Result<(Conn, Producer<T, ShmemRw>), Error>
+    join: J,
+) -> Result<(Conn, J::Endpoint), ConnectError<J::Error>>
 where
-    T: Copy + TypeHash,
+    J: Join,
 {
-    unsafe { logon(os::connect(path)?, name) }
+    let (conn, fd) = logon_fd(os::connect(path)?, J::HASH, name)?;
+    let shmem = J::Shmem::join(fd).map_err(ConnectError::BadMap)?;
+    let endpoint = unsafe { join.join(shmem) }.map_err(ConnectError::BadQueue)?;
+
+    Ok((conn, endpoint))
 }
 
-/// Sends the logon on `stream` and joins the queue of the reply.
-///
-/// # Safety
-///
-/// See [`connect`].
-unsafe fn logon<T>(
+/// Sends a logon for `hash` and `name` on `stream` and returns the session and
+/// shared-memory fd from the server's reply.
+fn logon_fd<E>(
     mut stream: UnixStream,
+    hash: u64,
     name: FixedStr<NAME_LEN>,
-) -> Result<(Conn, Producer<T, ShmemRw>), Error>
-where
-    T: Copy + TypeHash,
-{
+) -> Result<(Conn, OwnedFd), ConnectError<E>> {
     // Send the logon.
     let mut logon = [0; LOGON_LEN];
-    logon[..size_of::<u64>()].copy_from_slice(&broadcast_fixed::hash::<T>().to_le_bytes());
-    logon[size_of::<u64>()..][..name.len()].copy_from_slice(name.as_bytes());
+    logon[..size_of::<u64>()].copy_from_slice(&hash.to_le_bytes());
+    logon[size_of::<u64>()..][..name.len()].copy_from_slice(name.as_str().as_bytes());
     match stream.write_all(&logon) {
         // The server can reject the client before it reads the logon; the
         // reply still comes.
@@ -118,20 +121,20 @@ where
             Err(Errno::EAGAIN) => {
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(Error::ReplyTimeout);
+                    return Err(ConnectError::ReplyTimeout);
                 }
                 let mut fd =
                     libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                 let timeout = left.as_micros().div_ceil(1000) as libc::c_int;
                 match Errno::result(unsafe { libc::poll(&raw mut fd, 1, timeout) }) {
                     Ok(_) | Err(Errno::EINTR) => {}
-                    Err(err) => return Err(Error::Io(err.into())),
+                    Err(err) => return Err(ConnectError::Io(err.into())),
                 }
             }
             Err(Errno::EINTR) => {}
             // The server closed with the logon unread and sent no reply.
-            Err(Errno::ECONNRESET) => return Err(Error::Closed),
-            Err(err) => return Err(Error::Io(err.into())),
+            Err(Errno::ECONNRESET) => return Err(ConnectError::Closed),
+            Err(err) => return Err(ConnectError::Io(err.into())),
         }
     };
     // Own each fd that came, so that none leaks.
@@ -158,36 +161,34 @@ where
         cmsg = unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) };
     }
     if received == 0 {
-        return Err(Error::Closed);
+        return Err(ConnectError::Closed);
     }
     // The buffer fits the largest rights message, so a truncation means that
     // this process had no free fd for one.
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err(Error::Io(Errno::EMFILE.into()));
+        return Err(ConnectError::Io(Errno::EMFILE.into()));
     }
     // An accept comes with one fd, a reject with none.
     let want = usize::from(byte[0] == REPLY_ACCEPT);
     if fds.len() != want {
-        return Err(Error::BadFds);
+        return Err(ConnectError::BadFds);
     }
     match byte[0] {
         REPLY_ACCEPT => {}
-        REPLY_FULL => return Err(Error::Full),
-        REPLY_LOGON_TIMEOUT => return Err(Error::LogonTimeout),
-        REPLY_BAD_LOGON => return Err(Error::BadLogon),
-        REPLY_UNKNOWN_QUEUE => return Err(Error::UnknownQueue),
-        REPLY_NAME_IN_USE => return Err(Error::NameInUse),
-        code => return Err(Error::BadReply(code)),
+        REPLY_FULL => return Err(ConnectError::Full),
+        REPLY_LOGON_TIMEOUT => return Err(ConnectError::LogonTimeout),
+        REPLY_BAD_LOGON => return Err(ConnectError::BadLogon),
+        REPLY_UNKNOWN_QUEUE => return Err(ConnectError::UnknownQueue),
+        REPLY_NAME_IN_USE => return Err(ConnectError::NameInUse),
+        code => return Err(ConnectError::BadReply(code)),
     }
-    let shmem = ShmemRw::join(fds.pop().unwrap()).map_err(Error::BadMap)?;
-    let producer = unsafe { Producer::join(shmem) }.map_err(Error::BadQueue)?;
 
-    Ok((Conn(stream), producer))
+    Ok((Conn(stream), fds.pop().unwrap()))
 }
 
-/// An error of a client.
+/// An error from [`connect`].
 #[derive(Debug)]
-pub enum Error {
+pub enum ConnectError<E> {
     /// I/O failed. It can be transient.
     Io(io::Error),
     /// The server had no free entry. It can be transient.
@@ -198,8 +199,8 @@ pub enum Error {
     ReplyTimeout,
     /// The server could not read the logon.
     BadLogon,
-    /// The server does not serve this queue: the client and server versions
-    /// differ.
+    /// The server does not serve this endpoint: the client and server versions
+    /// or roles differ.
     UnknownQueue,
     /// Another client has this name. It can be transient: the server may not
     /// have seen the end of an earlier session yet.
@@ -213,19 +214,17 @@ pub enum Error {
     BadFds,
     /// The fd from the server cannot be mapped.
     BadMap(io::Error),
-    /// The fd from the server does not hold a valid queue.
-    BadQueue(JoinError),
-    /// The server sent data after the logon.
-    UnexpectedData,
+    /// The fd from the server does not hold a valid endpoint.
+    BadQueue(E),
 }
 
-impl From<io::Error> for Error {
+impl<E> From<io::Error> for ConnectError<E> {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
     }
 }
 
-impl Display for Error {
+impl<E: Display> Display for ConnectError<E> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(err) => write!(f, "I/O failed; err={err}"),
@@ -240,12 +239,31 @@ impl Display for Error {
             Self::BadFds => write!(f, "Wrong fd count for reply"),
             Self::BadMap(err) => write!(f, "Map of queue failed; err={err}"),
             Self::BadQueue(err) => write!(f, "Bad queue; err={err}"),
+        }
+    }
+}
+
+impl<E: Display + Debug> std::error::Error for ConnectError<E> {}
+
+/// An error from [`Conn::is_closed`].
+#[derive(Debug)]
+pub enum ConnError {
+    /// I/O failed.
+    Io(io::Error),
+    /// The server sent data after the logon.
+    UnexpectedData,
+}
+
+impl Display for ConnError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "I/O failed; err={err}"),
             Self::UnexpectedData => write!(f, "Server sent data after the logon"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for ConnError {}
 
 /// Sends the reply `code` to a client that the server then drops. Never
 /// blocks.
@@ -273,14 +291,14 @@ impl Conn {
     ///
     /// # Errors
     ///
-    /// - [`Error::UnexpectedData`] if the server sent data after the logon.
-    /// - [`Error::Io`] if `recv` fails.
-    pub fn is_closed(&self) -> Result<bool, Error> {
+    /// - [`ConnError::UnexpectedData`] if the server sent data after the logon.
+    /// - [`ConnError::Io`] if `recv` fails.
+    pub fn is_closed(&self) -> Result<bool, ConnError> {
         match recv(self.0.as_raw_fd(), &mut [0], MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT) {
             Ok(0) | Err(Errno::ECONNRESET) => Ok(true),
             Err(Errno::EAGAIN) => Ok(false),
-            Ok(_) => Err(Error::UnexpectedData),
-            Err(err) => Err(Error::Io(err.into())),
+            Ok(_) => Err(ConnError::UnexpectedData),
+            Err(err) => Err(ConnError::Io(err.into())),
         }
     }
 }
@@ -315,7 +333,10 @@ enum State {
         logon: [u8; LOGON_LEN],
         read: usize,
     },
-    Session(FixedStr<NAME_LEN>),
+    Session {
+        hash: u64,
+        name: FixedStr<NAME_LEN>,
+    },
 }
 
 impl Server {
@@ -360,7 +381,7 @@ impl Server {
                 .flatten()
                 .filter_map(|client| match client.state {
                     State::Pending { deadline, .. } => Some(deadline),
-                    State::Session(_) => None,
+                    State::Session { .. } => None,
                 })
                 .min();
             let wake = deadline.map_or(end, |deadline| std::cmp::min(end, deadline));
@@ -380,10 +401,11 @@ impl Server {
                 // Find a session that ended; a close comes before a later
                 // logon.
                 let ended = self.clients.iter_mut().find_map(|entry| {
-                    let Some(Client { stream, state: State::Session(name) }) = entry else {
+                    let Some(Client { stream, state: State::Session { hash, name } }) = entry
+                    else {
                         return None;
                     };
-                    let close = match recv(
+                    let reason = match recv(
                         stream.as_raw_fd(),
                         &mut [0],
                         MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
@@ -393,7 +415,7 @@ impl Server {
                         Ok(_) => Close::UnexpectedData,
                         Err(err) => panic!("recv failed; err={err}"),
                     };
-                    let event = Event::Closed(*name, close);
+                    let event = Event::Closed { hash: *hash, name: *name, reason };
                     *entry = None;
 
                     Some(event)
@@ -490,10 +512,17 @@ impl Server {
 
 /// A change that [`Server::poll`] reports.
 pub enum Event<'a> {
-    /// A client sent its logon. Serve it or reject it.
+    /// A client sent its logon. Accept it or reject it.
     Logon(Logon<'a>),
-    /// The session of this name ended.
-    Closed(FixedStr<NAME_LEN>, Close),
+    /// A session ended.
+    Closed {
+        /// The [`Join::HASH`] of the session's endpoint.
+        hash: u64,
+        /// The name the client gave at logon.
+        name: FixedStr<NAME_LEN>,
+        /// Why the session ended.
+        reason: Close,
+    },
     /// The server dropped a client that had no session.
     Rejected(Reject),
 }
@@ -519,7 +548,7 @@ pub enum Reject {
     BadLogon,
 }
 
-/// A client that waits for its queue. Serve it or reject it. A drop closes
+/// A client that waits for its endpoint. Accept it or reject it. A drop closes
 /// it with no reply.
 pub struct Logon<'a> {
     server: &'a mut Server,
@@ -529,7 +558,7 @@ pub struct Logon<'a> {
 }
 
 impl Logon<'_> {
-    /// The [`broadcast_fixed::hash`] of the queue the client wants.
+    /// The [`Join::HASH`] of the endpoint the client wants.
     #[must_use]
     pub const fn hash(&self) -> u64 {
         self.hash
@@ -543,8 +572,11 @@ impl Logon<'_> {
         self.name
     }
 
-    /// Makes the client's queue of `T`, sends it and starts the session. Never
+    /// Sends the fd of `offer` to the client and starts the session. Never
     /// blocks.
+    ///
+    /// Exclusive handles implement [`Offer`] by value so they are consumed on
+    /// accept; shareable handles implement it by shared reference.
     ///
     /// # Errors
     ///
@@ -552,29 +584,12 @@ impl Logon<'_> {
     ///
     /// # Panics
     ///
-    /// If the client wants a different queue.
-    ///
-    /// # Safety
-    ///
-    /// - The client must be a [`connect`] of this crate.
-    /// - `T` must hold no pointer or reference: one from the client is not
-    ///   valid here.
-    pub unsafe fn serve<T>(self, capacity: usize, page: Page) -> io::Result<Consumer<T, ShmemRw>>
-    where
-        T: Copy + TypeHash,
-    {
+    /// If `self.hash() != O::HASH`.
+    #[expect(clippy::needless_pass_by_value, reason = "consumes exclusive offers by value")]
+    pub fn accept<O: Offer>(self, offer: O) -> io::Result<()> {
         const FD_LEN: u32 = RawFd::BITS / 8;
 
-        assert_eq!(
-            self.hash,
-            broadcast_fixed::hash::<T>(),
-            "queue hash mismatch; name={}",
-            self.name
-        );
-
-        // Join the queue before the client can write to it.
-        let (shmem, fd) = broadcast_fixed::create::<T>(capacity, page);
-        let consumer = unsafe { Consumer::join(shmem) }.unwrap();
+        assert_eq!(self.hash, O::HASH, "queue hash mismatch; name={}", self.name);
 
         // Send one byte with the fd attached; the control buffer is on the
         // stack.
@@ -595,7 +610,7 @@ impl Logon<'_> {
             (*cmsg).cmsg_len = libc::CMSG_LEN(FD_LEN) as _;
             libc::CMSG_DATA(cmsg)
                 .cast::<RawFd>()
-                .write_unaligned(fd.as_raw_fd());
+                .write_unaligned(offer.as_fd().as_raw_fd());
 
             libc::sendmsg(
                 client.stream.as_raw_fd(),
@@ -606,9 +621,9 @@ impl Logon<'_> {
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
-        client.state = State::Session(self.name);
+        client.state = State::Session { hash: self.hash, name: self.name };
 
-        Ok(consumer)
+        Ok(())
     }
 
     /// Rejects the client and sends it the reason. Never blocks.
@@ -627,7 +642,7 @@ impl Logon<'_> {
 /// Why a caller rejects a [`Logon`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// The caller does not serve the queue of [`Logon::hash`].
+    /// The caller does not serve the endpoint of [`Logon::hash`].
     UnknownQueue,
     /// A session of [`Logon::name`] exists.
     NameInUse,
@@ -645,13 +660,17 @@ impl Drop for Logon<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::io::{IoSlice, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::thread::JoinHandleExt;
     use std::path::PathBuf;
 
     use nix::sys::socket::{ControlMessage, sendmsg};
-    use oc_queue::broadcast_fixed::ReadError;
+    use oc_alloc::Page;
+    use oc_queue::{broadcast_fixed, broadcast_var};
+    use oc_shmem::ShmemRw;
+    use oc_type_hash::TypeHash;
     use tempfile::TempDir;
 
     use super::*;
@@ -668,6 +687,23 @@ mod tests {
         price: f64,
     }
 
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        TypeHash,
+        zerocopy::FromBytes,
+        zerocopy::Immutable,
+        zerocopy::IntoBytes,
+    )]
+    #[repr(C)]
+    struct Meta {
+        tag: u32,
+        key: u32,
+    }
+
     /// Returns a socket path in a new directory that the drop removes.
     fn socket() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -676,11 +712,13 @@ mod tests {
         (dir, path)
     }
 
-    /// Returns the logon bytes of a client named `NAME` that wants `Msg`.
+    /// Returns the logon bytes of a client named `NAME` that wants a fixed
+    /// producer of `Msg`.
     fn logon() -> [u8; LOGON_LEN] {
         let mut logon = [0; LOGON_LEN];
-        logon[..size_of::<u64>()].copy_from_slice(&broadcast_fixed::hash::<Msg>().to_le_bytes());
-        logon[size_of::<u64>()..][..NAME.len()].copy_from_slice(NAME.as_bytes());
+        logon[..size_of::<u64>()]
+            .copy_from_slice(&broadcast_fixed::ProducerFd::<Msg>::HASH.to_le_bytes());
+        logon[size_of::<u64>()..][..NAME.len()].copy_from_slice(NAME.as_str().as_bytes());
 
         logon
     }
@@ -694,16 +732,29 @@ mod tests {
         logon
     }
 
+    /// Helper for offering a 16-slot `broadcast_fixed` queue of `Msg`.
+    fn serve_msg(logon: Logon<'_>) -> io::Result<broadcast_fixed::Consumer<Msg, ShmemRw>> {
+        let (consumer, offer) = unsafe { broadcast_fixed::offer_producer::<Msg>(16, Page::Base) };
+        logon.accept(offer)?;
+
+        Ok(consumer)
+    }
+
     #[test]
     fn session() {
         let (_dir, path) = socket();
         let mut server = Server::bind(&path, LIMITS);
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.unwrap());
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.unwrap()
+            });
             let logon = accept(&mut server);
-            assert_eq!((logon.hash(), logon.name()), (broadcast_fixed::hash::<Msg>(), NAME));
-            let mut consumer = unsafe { logon.serve::<Msg>(16, Page::Base) }.unwrap();
+            assert_eq!(
+                (logon.hash(), logon.name()),
+                (broadcast_fixed::ProducerFd::<Msg>::HASH, NAME)
+            );
+            let mut consumer = serve_msg(logon).unwrap();
             let (conn, mut producer) = client.join().unwrap();
 
             // The client's messages arrive.
@@ -716,8 +767,12 @@ mod tests {
             assert!(!conn.is_closed().unwrap());
             assert!(server.poll(Duration::ZERO).is_none());
             drop((conn, producer));
-            assert!(matches!(server.poll(WAIT), Some(Event::Closed(NAME, Close::Eof))));
-            assert!(matches!(consumer.try_read(), Err(ReadError::Closed)));
+            assert!(matches!(
+                server.poll(WAIT),
+                Some(Event::Closed { hash, name: NAME, reason: Close::Eof })
+                    if hash == broadcast_fixed::ProducerFd::<Msg>::HASH
+            ));
+            assert!(matches!(consumer.try_read(), Err(broadcast_fixed::ReadError::Closed)));
         });
     }
 
@@ -727,8 +782,10 @@ mod tests {
         let mut server = Server::bind(&path, LIMITS);
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.unwrap());
-            unsafe { accept(&mut server).serve::<Msg>(16, Page::Base) }.unwrap();
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.unwrap()
+            });
+            serve_msg(accept(&mut server)).unwrap();
             let (conn, _producer) = client.join().unwrap();
 
             drop(server);
@@ -743,10 +800,12 @@ mod tests {
         let mut server = Server::bind(&path, LIMITS);
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
             drop(accept(&mut server));
 
-            assert!(matches!(client.join().unwrap(), Err(Error::Closed)));
+            assert!(matches!(client.join().unwrap(), Err(ConnectError::Closed)));
         });
 
         // The client's entry is free again.
@@ -760,12 +819,14 @@ mod tests {
 
         for refusal in [Refusal::UnknownQueue, Refusal::NameInUse] {
             std::thread::scope(|scope| {
-                let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+                let client = scope.spawn(|| {
+                    unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+                });
                 accept(&mut server).reject(refusal);
 
                 match (refusal, client.join().unwrap()) {
-                    (Refusal::UnknownQueue, Err(Error::UnknownQueue))
-                    | (Refusal::NameInUse, Err(Error::NameInUse)) => {}
+                    (Refusal::UnknownQueue, Err(ConnectError::UnknownQueue))
+                    | (Refusal::NameInUse, Err(ConnectError::NameInUse)) => {}
                     (_, res) => panic!("wrong result; refusal={refusal:?}; res={res:?}"),
                 }
             });
@@ -782,10 +843,14 @@ mod tests {
         let mut server = Server::bind(&path, LIMITS);
 
         std::thread::scope(|scope| {
-            scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
             let logon = accept(&mut server);
+            let (_consumer, offer) =
+                unsafe { broadcast_fixed::offer_producer::<u64>(16, Page::Base) };
 
-            let _ = unsafe { logon.serve::<u64>(16, Page::Base) };
+            let _ = logon.accept(offer);
         });
     }
 
@@ -801,7 +866,7 @@ mod tests {
         // The server takes the logon when it arrives.
         client.write_all(&logon()).unwrap();
         let logon = accept(&mut server);
-        assert_eq!((logon.hash(), logon.name()), (broadcast_fixed::hash::<Msg>(), NAME));
+        assert_eq!((logon.hash(), logon.name()), (broadcast_fixed::ProducerFd::<Msg>::HASH, NAME));
     }
 
     #[test]
@@ -885,7 +950,7 @@ mod tests {
 
         client.write_all(&logon()[20..]).unwrap();
         let logon = accept(&mut server);
-        assert_eq!((logon.hash(), logon.name()), (broadcast_fixed::hash::<Msg>(), NAME));
+        assert_eq!((logon.hash(), logon.name()), (broadcast_fixed::ProducerFd::<Msg>::HASH, NAME));
     }
 
     #[test]
@@ -955,13 +1020,15 @@ mod tests {
         assert!(server.poll(Duration::ZERO).is_none());
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
 
             // The server drops the extra client with its logon unread.
             std::thread::sleep(Duration::from_millis(5));
             assert!(matches!(server.poll(WAIT), Some(Event::Rejected(Reject::Full))));
 
-            assert!(matches!(client.join().unwrap(), Err(Error::Full)));
+            assert!(matches!(client.join().unwrap(), Err(ConnectError::Full)));
         });
     }
 
@@ -973,7 +1040,11 @@ mod tests {
         server.write_all(&[REPLY_FULL]).unwrap();
         drop(server);
 
-        assert!(matches!(unsafe { super::logon::<Msg>(client, NAME) }.map(drop), Err(Error::Full)));
+        assert!(matches!(
+            super::logon_fd::<Infallible>(client, broadcast_fixed::ProducerFd::<Msg>::HASH, NAME)
+                .map(drop),
+            Err(ConnectError::Full)
+        ));
     }
 
     #[test]
@@ -1001,7 +1072,7 @@ mod tests {
 
         let client = std::thread::spawn({
             let path = path.clone();
-            move || unsafe { connect::<Msg>(&path, NAME) }.map(drop)
+            move || unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
         });
 
         // Interrupt the client while it waits for its queue.
@@ -1009,7 +1080,7 @@ mod tests {
         unsafe { libc::pthread_kill(client.as_pthread_t(), libc::SIGUSR1) };
         std::thread::sleep(Duration::from_millis(10));
 
-        let _ = unsafe { accept(&mut server).serve::<Msg>(16, Page::Base) };
+        let _ = serve_msg(accept(&mut server));
         client.join().unwrap().unwrap();
     }
 
@@ -1025,7 +1096,7 @@ mod tests {
 
         let client = std::thread::spawn(move || {
             let start = Instant::now();
-            let res = unsafe { connect::<Msg>(&path, NAME) }.map(drop);
+            let res = unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop);
 
             (res, start.elapsed())
         });
@@ -1040,7 +1111,7 @@ mod tests {
         }
 
         let (res, elapsed) = client.join().unwrap();
-        assert!(matches!(res, Err(Error::ReplyTimeout)));
+        assert!(matches!(res, Err(ConnectError::ReplyTimeout)));
         assert!(
             elapsed < Duration::from_millis(500),
             "connect waited too long; elapsed={elapsed:?}"
@@ -1057,14 +1128,18 @@ mod tests {
         let _queued = UnixStream::connect(&path).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(unsafe { connect::<Msg>(&path, NAME) }.map(drop)));
+        std::thread::spawn(move || {
+            tx.send(unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop))
+        });
 
         let res = match rx.recv_timeout(WAIT) {
             Ok(res) => res,
             // `Timeout` if `connect` blocks, `Disconnected` if it panics.
             Err(err) => panic!("no result from connect; err={err:?}"),
         };
-        assert!(matches!(res, Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EAGAIN)));
+        assert!(
+            matches!(res, Err(ConnectError::Io(err)) if err.raw_os_error() == Some(libc::EAGAIN))
+        );
     }
 
     #[test]
@@ -1074,10 +1149,14 @@ mod tests {
 
         let mut client = UnixStream::connect(&path).unwrap();
         client.write_all(&logon()).unwrap();
-        unsafe { accept(&mut server).serve::<Msg>(16, Page::Base) }.unwrap();
+        serve_msg(accept(&mut server)).unwrap();
 
         client.write_all(&[0]).unwrap();
-        assert!(matches!(server.poll(WAIT), Some(Event::Closed(NAME, Close::UnexpectedData))));
+        assert!(matches!(
+            server.poll(WAIT),
+            Some(Event::Closed { hash, name: NAME, reason: Close::UnexpectedData })
+                if hash == broadcast_fixed::ProducerFd::<Msg>::HASH
+        ));
     }
 
     #[test]
@@ -1087,7 +1166,7 @@ mod tests {
 
         let mut first = UnixStream::connect(&path).unwrap();
         first.write_all(&logon()).unwrap();
-        unsafe { accept(&mut server).serve::<Msg>(16, Page::Base) }.unwrap();
+        serve_msg(accept(&mut server)).unwrap();
 
         // The first client leaves, then a second one connects.
         drop(first);
@@ -1095,7 +1174,11 @@ mod tests {
         second.write_all(&logon()).unwrap();
 
         // The close comes first, and the second client gets the free entry.
-        assert!(matches!(server.poll(WAIT), Some(Event::Closed(NAME, Close::Eof))));
+        assert!(matches!(
+            server.poll(WAIT),
+            Some(Event::Closed { hash, name: NAME, reason: Close::Eof })
+                if hash == broadcast_fixed::ProducerFd::<Msg>::HASH
+        ));
         assert!(matches!(server.poll(WAIT), Some(Event::Logon(_))));
     }
 
@@ -1121,10 +1204,12 @@ mod tests {
 
         for fds in [&[][..], &raw[..2], &raw[..]] {
             std::thread::scope(|scope| {
-                let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+                let client = scope.spawn(|| {
+                    unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+                });
                 let _server = reply(&listener, REPLY_ACCEPT, fds);
 
-                assert!(matches!(client.join().unwrap(), Err(Error::BadFds)));
+                assert!(matches!(client.join().unwrap(), Err(ConnectError::BadFds)));
             });
         }
     }
@@ -1136,10 +1221,12 @@ mod tests {
         let (_, fd) = ShmemRw::create(1, Page::Base);
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
             let _server = reply(&listener, REPLY_FULL, &[fd.as_raw_fd()]);
 
-            assert!(matches!(client.join().unwrap(), Err(Error::BadFds)));
+            assert!(matches!(client.join().unwrap(), Err(ConnectError::BadFds)));
         });
     }
 
@@ -1150,10 +1237,12 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
             let _server = reply(&listener, REPLY_ACCEPT, &[file.as_raw_fd()]);
 
-            assert!(matches!(client.join().unwrap(), Err(Error::BadMap(_))));
+            assert!(matches!(client.join().unwrap(), Err(ConnectError::BadMap(_))));
         });
     }
 
@@ -1163,10 +1252,12 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
             let _server = reply(&listener, 200, &[]);
 
-            assert!(matches!(client.join().unwrap(), Err(Error::BadReply(200))));
+            assert!(matches!(client.join().unwrap(), Err(ConnectError::BadReply(200))));
         });
     }
 
@@ -1178,10 +1269,15 @@ mod tests {
         let (_, fd) = ShmemRw::create(1, Page::Base);
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.map(drop));
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.map(drop)
+            });
             let _server = reply(&listener, REPLY_ACCEPT, &[fd.as_raw_fd()]);
 
-            assert!(matches!(client.join().unwrap(), Err(Error::BadQueue(JoinError::Capacity(0)))));
+            assert!(matches!(
+                client.join().unwrap(),
+                Err(ConnectError::BadQueue(broadcast_fixed::JoinError::Capacity(0)))
+            ));
         });
     }
 
@@ -1192,13 +1288,15 @@ mod tests {
         let (_shmem, fd) = broadcast_fixed::create::<Msg>(16, Page::Base);
 
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| unsafe { connect::<Msg>(&path, NAME) }.unwrap());
+            let client = scope.spawn(|| {
+                unsafe { connect(&path, NAME, broadcast_fixed::producer::<Msg>()) }.unwrap()
+            });
             let mut server = reply(&listener, REPLY_ACCEPT, &[fd.as_raw_fd()]);
             let (conn, _producer) = client.join().unwrap();
 
             server.write_all(&[0]).unwrap();
 
-            assert!(matches!(conn.is_closed(), Err(Error::UnexpectedData)));
+            assert!(matches!(conn.is_closed(), Err(ConnError::UnexpectedData)));
         });
     }
 
@@ -1210,5 +1308,222 @@ mod tests {
         // A path that exists is an error, and the file is not touched.
         assert!(std::panic::catch_unwind(|| Server::bind(&path, LIMITS)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "key");
+    }
+
+    #[test]
+    fn var_session_start_and_live() {
+        const START_NAME: FixedStr<NAME_LEN> = FixedStr::new("reader-start");
+        const LIVE_NAME: FixedStr<NAME_LEN> = FixedStr::new("reader-live");
+
+        let (_dir, path) = socket();
+        let mut server = Server::bind(&path, LIMITS);
+        let (mut producer, consumer_fd) =
+            broadcast_var::offer_consumer::<Meta>(16, 4096, Page::Base);
+
+        let first_meta = Meta { tag: 1, key: 10 };
+        producer.write(&first_meta, b"before");
+
+        std::thread::scope(|scope| {
+            let start_client = scope.spawn(|| {
+                unsafe { connect(&path, START_NAME, broadcast_var::start::<Meta>()) }.unwrap()
+            });
+            let logon = accept(&mut server);
+            assert_eq!(
+                (logon.hash(), logon.name()),
+                (broadcast_var::ConsumerFd::<Meta>::HASH, START_NAME)
+            );
+            logon.accept(&consumer_fd).unwrap();
+            let (start_conn, mut start_rx) = start_client.join().unwrap();
+
+            let live_client = scope.spawn(|| {
+                unsafe { connect(&path, LIVE_NAME, broadcast_var::live::<Meta>()) }.unwrap()
+            });
+            let logon = accept(&mut server);
+            assert_eq!(
+                (logon.hash(), logon.name()),
+                (broadcast_var::ConsumerFd::<Meta>::HASH, LIVE_NAME)
+            );
+            logon.accept(&consumer_fd).unwrap();
+            let (live_conn, mut live_rx) = live_client.join().unwrap();
+
+            let second_meta = Meta { tag: 2, key: 20 };
+            let third_meta = Meta { tag: 1, key: 30 };
+            producer.write(&second_meta, b"skipped-by-filter");
+            producer.write(&third_meta, b"after");
+
+            // The start consumer sees every record from seq 1.
+            let mut buf = [0u8; 64];
+            let item = start_rx.try_read(&mut buf).unwrap();
+            assert_eq!(
+                (item.seq, item.meta, &buf[..item.len]),
+                (1, first_meta, b"before".as_slice())
+            );
+
+            // Filter skips record 2 and delivers record 3.
+            assert_eq!(
+                start_rx
+                    .try_read_if(|meta| meta.tag == 1, &mut buf)
+                    .unwrap(),
+                broadcast_var::Read::Skipped
+            );
+            let broadcast_var::Read::Item(item) = start_rx
+                .try_read_if(|meta| meta.tag == 1, &mut buf)
+                .unwrap()
+            else {
+                panic!("expected record 3");
+            };
+            assert_eq!(
+                (item.seq, item.meta, &buf[..item.len]),
+                (3, third_meta, b"after".as_slice())
+            );
+            assert!(matches!(start_rx.try_read(&mut buf), Err(broadcast_var::ReadError::Empty)));
+
+            // The live consumer starts after record 1 and sees records 2 and 3.
+            let item = live_rx.try_read(&mut buf).unwrap();
+            assert_eq!(
+                (item.seq, item.meta, &buf[..item.len]),
+                (2, second_meta, b"skipped-by-filter".as_slice())
+            );
+            let item = live_rx.try_read(&mut buf).unwrap();
+            assert_eq!(
+                (item.seq, item.meta, &buf[..item.len]),
+                (3, third_meta, b"after".as_slice())
+            );
+
+            // Both sessions report close independently.
+            assert!(!start_conn.is_closed().unwrap());
+            assert!(!live_conn.is_closed().unwrap());
+            drop(start_conn);
+            assert!(matches!(
+                server.poll(WAIT),
+                Some(Event::Closed { hash, name: START_NAME, reason: Close::Eof })
+                    if hash == broadcast_var::ConsumerFd::<Meta>::HASH
+            ));
+            drop(live_conn);
+            assert!(matches!(
+                server.poll(WAIT),
+                Some(Event::Closed { hash, name: LIVE_NAME, reason: Close::Eof })
+                    if hash == broadcast_var::ConsumerFd::<Meta>::HASH
+            ));
+
+            // Dropping the producer closes the shared queue for readers.
+            drop(producer);
+            assert!(matches!(start_rx.try_read(&mut buf), Err(broadcast_var::ReadError::Closed)));
+            assert!(matches!(live_rx.try_read(&mut buf), Err(broadcast_var::ReadError::Closed)));
+        });
+    }
+
+    #[test]
+    fn var_server_exit() {
+        let (_dir, path) = socket();
+        let mut server = Server::bind(&path, LIMITS);
+        let (_producer, consumer_fd) = broadcast_var::offer_consumer::<Meta>(16, 4096, Page::Base);
+
+        std::thread::scope(|scope| {
+            let client = scope
+                .spawn(|| unsafe { connect(&path, NAME, broadcast_var::live::<Meta>()) }.unwrap());
+            accept(&mut server).accept(&consumer_fd).unwrap();
+            let (conn, _consumer) = client.join().unwrap();
+
+            drop(server);
+
+            assert!(conn.is_closed().unwrap());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "queue hash mismatch")]
+    fn var_hash_mismatch() {
+        let (_dir, path) = socket();
+        let mut server = Server::bind(&path, LIMITS);
+        let (_producer, other_fd) = broadcast_var::offer_consumer::<u64>(16, 4096, Page::Base);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| unsafe { connect(&path, NAME, broadcast_var::live::<Meta>()) }.map(drop));
+            let logon = accept(&mut server);
+
+            let _ = logon.accept(&other_fd);
+        });
+    }
+
+    #[test]
+    fn var_bad_queue() {
+        let (_dir, path) = socket();
+        let listener = UnixListener::bind(&path).unwrap();
+        // A zeroed region has slot capacity 0.
+        let (_, fd) = ShmemRw::create(1, Page::Base);
+
+        std::thread::scope(|scope| {
+            let client = scope
+                .spawn(|| unsafe { connect(&path, NAME, broadcast_var::live::<Meta>()) }.map(drop));
+            let _server = reply(&listener, REPLY_ACCEPT, &[fd.as_raw_fd()]);
+
+            assert!(matches!(
+                client.join().unwrap(),
+                Err(ConnectError::BadQueue(broadcast_var::JoinError::SlotCapacity(0)))
+            ));
+        });
+    }
+
+    #[test]
+    fn mixed_server_routes_fixed_and_var() {
+        const CLIENT_NAME: FixedStr<NAME_LEN> = FixedStr::new("worker");
+
+        let (_dir, path) = socket();
+        let mut server = Server::bind(&path, LIMITS);
+        let (mut var_tx, var_fd) = broadcast_var::offer_consumer::<Meta>(16, 4096, Page::Base);
+        let mut local_rx = var_fd.join_start().unwrap();
+
+        std::thread::scope(|scope| {
+            let var_client = scope.spawn(|| {
+                unsafe { connect(&path, CLIENT_NAME, broadcast_var::live::<Meta>()) }.unwrap()
+            });
+            let logon = accept(&mut server);
+            assert_eq!(
+                (logon.hash(), logon.name()),
+                (broadcast_var::ConsumerFd::<Meta>::HASH, CLIENT_NAME)
+            );
+            logon.accept(&var_fd).unwrap();
+            let (var_conn, mut var_rx) = var_client.join().unwrap();
+
+            let fixed_client = scope.spawn(|| {
+                unsafe { connect(&path, CLIENT_NAME, broadcast_fixed::producer::<Msg>()) }.unwrap()
+            });
+            let logon = accept(&mut server);
+            assert_eq!(
+                (logon.hash(), logon.name()),
+                (broadcast_fixed::ProducerFd::<Msg>::HASH, CLIENT_NAME)
+            );
+            let mut fixed_rx = serve_msg(logon).unwrap();
+            let (fixed_conn, mut fixed_tx) = fixed_client.join().unwrap();
+
+            let meta = Meta { tag: 7, key: 9 };
+            var_tx.write(&meta, b"tick");
+            let mut buf = [0u8; 16];
+            let item = var_rx.try_read(&mut buf).unwrap();
+            assert_eq!((item.meta, &buf[..item.len]), (meta, b"tick".as_slice()));
+            let local_item = local_rx.try_read(&mut buf).unwrap();
+            assert_eq!((local_item.meta, &buf[..local_item.len]), (meta, b"tick".as_slice()));
+
+            let msg = Msg { seq: 1, price: 42.0 };
+            fixed_tx.write(&msg);
+            assert_eq!(fixed_rx.try_read().unwrap(), msg);
+
+            // Both sessions share `CLIENT_NAME` and are distinguished by `hash`
+            // on close.
+            drop(var_conn);
+            assert!(matches!(
+                server.poll(WAIT),
+                Some(Event::Closed { hash, name: CLIENT_NAME, reason: Close::Eof })
+                    if hash == broadcast_var::ConsumerFd::<Meta>::HASH
+            ));
+            drop(fixed_conn);
+            assert!(matches!(
+                server.poll(WAIT),
+                Some(Event::Closed { hash, name: CLIENT_NAME, reason: Close::Eof })
+                    if hash == broadcast_fixed::ProducerFd::<Msg>::HASH
+            ));
+        });
     }
 }

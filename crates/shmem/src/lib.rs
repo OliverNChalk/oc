@@ -2,7 +2,7 @@
 //! POSIX shared memory object on macOS.
 
 use std::num::NonZeroUsize;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 
 use nix::errno::Errno;
@@ -120,6 +120,78 @@ impl Drop for ShmemRo {
     fn drop(&mut self) {
         unsafe { munmap(self.ptr.cast(), self.len) }.unwrap();
     }
+}
+
+/// A shared-memory mapping ([`ShmemRw`] or [`ShmemRo`]).
+pub trait Mapping: Sized {
+    /// Maps the region behind `fd`.
+    ///
+    /// # Errors
+    ///
+    /// If `fstat` or `mmap` fails. `EINVAL` if the region is empty.
+    fn join(fd: impl AsFd) -> std::io::Result<Self>;
+}
+
+impl Mapping for ShmemRw {
+    fn join(fd: impl AsFd) -> std::io::Result<Self> {
+        Self::join(fd)
+    }
+}
+
+impl Mapping for ShmemRo {
+    fn join(fd: impl AsFd) -> std::io::Result<Self> {
+        Self::join(fd)
+    }
+}
+
+/// Descriptor for joining a shared-memory endpoint received over IPC.
+///
+/// # Safety
+///
+/// [`Self::HASH`] must uniquely identify the memory layout, element/metadata
+/// type, and client role of [`Self::Endpoint`].
+pub unsafe trait Join {
+    /// Wire hash sent in the logon; identifies layout, type, and client role.
+    const HASH: u64;
+    /// Required mapping permissions ([`ShmemRw`] or [`ShmemRo`]).
+    type Shmem: Mapping;
+    /// Joined endpoint returned to the caller.
+    type Endpoint;
+    /// Error returned if the mapped region is not valid for this endpoint.
+    type Error;
+
+    /// Joins the endpoint backed by `shmem`.
+    ///
+    /// # Safety
+    ///
+    /// - `shmem` must hold a region created for the matching [`Offer`].
+    /// - Any endpoint-specific preconditions must hold (for example,
+    ///   exclusivity when the region allows only one producer or consumer, and
+    ///   any value-validity requirements on transferred items).
+    unsafe fn join(self, shmem: Self::Shmem) -> Result<Self::Endpoint, Self::Error>;
+}
+
+/// Typed shared-memory handle offered by a server to a logging-on IPC client.
+///
+/// Exclusive 1:1 handles implement `Offer` by value so the compiler prevents
+/// offering the same handle to two clients. Shareable 1:N handles implement
+/// `Offer` for `&Self` so the same read-only handle can be offered repeatedly.
+///
+/// # Safety
+///
+/// - [`Self::HASH`] must match the [`Join::HASH`] of the client endpoint that
+///   the fd behind [`Self::as_fd`] was created for, and the region must satisfy
+///   the preconditions of the matching [`Join::join`].
+/// - The implementation must uphold the endpoint's sharing and exclusivity
+///   invariants: for example, an exclusive 1:1 endpoint's fd must not be
+///   offered to more than one client (whether via `&Self`, `Clone`, or shared
+///   interior handles).
+pub unsafe trait Offer {
+    /// Wire hash expected from the client's logon.
+    const HASH: u64;
+
+    /// The shared-memory fd sent to the client.
+    fn as_fd(&self) -> BorrowedFd<'_>;
 }
 
 /// Maps the region behind `fd` with `prot`.

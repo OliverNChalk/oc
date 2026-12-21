@@ -26,17 +26,18 @@
 
 use std::alloc::{Allocator, Global, Layout};
 use std::fmt::{Display, Formatter};
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use oc_alloc::Page;
-use oc_shmem::ShmemRw;
+use oc_shmem::{Join, Offer, ShmemRw};
 use oc_type_hash::TypeHash;
 
-use crate::shared::AlignedU64;
+use crate::shared::{AlignedU64, QUEUE_BROADCAST_FIXED, ROLE_PRODUCER};
 
 /// Creates a queue with `capacity` slots on the heap.
 ///
@@ -123,7 +124,103 @@ pub const fn hash<T>() -> u64
 where
     T: TypeHash,
 {
-    oc_type_hash::mix(Header::HASH, T::HASH)
+    oc_type_hash::mix(oc_type_hash::mix(Header::HASH, T::HASH), QUEUE_BROADCAST_FIXED)
+}
+
+/// Creates a queue in shared memory, joins it as the consumer, and returns an
+/// exclusive [`ProducerFd`] to offer to one IPC client.
+///
+/// Joining before offering ensures the consumer does not miss early writes
+/// after the client connects.
+///
+/// # Panics
+///
+/// See [`create`].
+///
+/// # Safety
+///
+/// - `T` must hold no pointer or reference: one from the client is not valid
+///   here.
+/// - At most one producer may join the queue, and it must follow the
+///   [`broadcast_fixed`](self) producer protocol with this queue's `capacity`
+///   (for example, via [`producer`] or [`Producer::join`]) and write only valid
+///   `T`.
+#[must_use]
+pub unsafe fn offer_producer<T>(
+    capacity: usize,
+    page: Page,
+) -> (Consumer<T, ShmemRw>, ProducerFd<T>)
+where
+    T: Copy + TypeHash,
+{
+    let (shmem, fd) = create::<T>(capacity, page);
+    let consumer = unsafe { Consumer::join(shmem) }.unwrap();
+
+    (consumer, ProducerFd { fd, _marker: PhantomData })
+}
+
+/// Exclusive IPC handle that lets one client join as [`Producer<T, ShmemRw>`].
+///
+/// Implements [`Offer`] by value so the compiler prevents offering the same
+/// queue to two clients:
+///
+/// ```compile_fail,E0277
+/// fn assert_offer<O: oc_shmem::Offer>(_: O) {}
+///
+/// fn check(fd: &oc_queue::broadcast_fixed::ProducerFd<u64>) {
+///     assert_offer(fd);
+/// }
+/// ```
+pub struct ProducerFd<T> {
+    fd: OwnedFd,
+    _marker: PhantomData<fn(T)>,
+}
+
+impl<T> ProducerFd<T>
+where
+    T: Copy + TypeHash,
+{
+    /// Wire hash expected from a client joining with [`producer`].
+    pub const HASH: u64 = oc_type_hash::mix(hash::<T>(), ROLE_PRODUCER);
+}
+
+unsafe impl<T> Offer for ProducerFd<T>
+where
+    T: Copy + TypeHash,
+{
+    const HASH: u64 = Self::HASH;
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// [`Join`] descriptor for joining a [`broadcast_fixed`](self) queue as its
+/// producer over IPC.
+pub struct ProducerJoin<T>(PhantomData<fn(T)>);
+
+/// Returns a [`Join`] descriptor for joining a [`Producer<T, ShmemRw>`] over
+/// IPC.
+#[must_use]
+pub const fn producer<T>() -> ProducerJoin<T>
+where
+    T: Copy + TypeHash,
+{
+    ProducerJoin(PhantomData)
+}
+
+unsafe impl<T> Join for ProducerJoin<T>
+where
+    T: Copy + TypeHash,
+{
+    const HASH: u64 = ProducerFd::<T>::HASH;
+    type Shmem = ShmemRw;
+    type Endpoint = Producer<T, ShmemRw>;
+    type Error = JoinError;
+
+    unsafe fn join(self, shmem: ShmemRw) -> Result<Self::Endpoint, Self::Error> {
+        unsafe { Producer::join(shmem) }
+    }
 }
 
 /// Returns the largest capacity of a queue of `T` that fits in `len` bytes.
@@ -623,6 +720,8 @@ impl Display for JoinError {
         }
     }
 }
+
+impl std::error::Error for JoinError {}
 
 /// An error from a consumer read.
 #[derive(Debug)]

@@ -26,17 +26,17 @@
 use std::alloc::{Allocator, Global, Layout};
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use oc_alloc::Page;
-use oc_shmem::{ShmemRo, ShmemRw};
+use oc_shmem::{Join, Offer, ShmemRo, ShmemRw};
 use oc_type_hash::TypeHash;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::shared::AlignedU64;
+use crate::shared::{AlignedU64, QUEUE_BROADCAST_VAR, ROLE_CONSUMER};
 
 /// Size in bytes of one descriptor slot in `mcache`.
 pub const SLOT_LEN: usize = size_of::<Slot>();
@@ -155,7 +155,141 @@ where
 {
     assert_meta::<M>();
 
-    oc_type_hash::mix(oc_type_hash::mix(Header::HASH, Slot::HASH), M::HASH)
+    oc_type_hash::mix(
+        oc_type_hash::mix(oc_type_hash::mix(Header::HASH, Slot::HASH), M::HASH),
+        QUEUE_BROADCAST_VAR,
+    )
+}
+
+/// Creates a queue in shared memory, joins it as the producer, and returns a
+/// shareable [`ConsumerFd`] to offer to IPC clients.
+///
+/// On Linux, the underlying fd is sealed read-only; on macOS (development
+/// only), it remains writable (see [`ShmemRw::create_ro_fd`]).
+///
+/// # Panics
+///
+/// See [`create`].
+#[must_use]
+pub fn offer_consumer<M>(
+    slot_capacity: usize,
+    data_capacity: usize,
+    page: Page,
+) -> (Producer<M, ShmemRw>, ConsumerFd<M>)
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    let (shmem, fd) = create::<M>(slot_capacity, data_capacity, page);
+    let producer = unsafe { Producer::join(shmem) }.unwrap();
+
+    (producer, ConsumerFd { fd, _marker: PhantomData })
+}
+
+/// Shareable IPC handle that lets clients join as [`Consumer<M, ShmemRo>`].
+///
+/// Implements [`Offer`] by shared reference (`&ConsumerFd<M>`) so the same
+/// handle can be offered to many clients. On Linux, the underlying fd is sealed
+/// read-only; on macOS (development only), it remains writable.
+pub struct ConsumerFd<M> {
+    fd: OwnedFd,
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M> ConsumerFd<M>
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    /// Wire hash expected from a client joining with [`live`] or [`start`].
+    pub const HASH: u64 = oc_type_hash::mix(hash::<M>(), ROLE_CONSUMER);
+
+    /// Maps this queue read-only and joins it at sequence number 1.
+    ///
+    /// # Errors
+    ///
+    /// If `fstat` or `mmap` fails.
+    pub fn join_start(&self) -> std::io::Result<Consumer<M, ShmemRo>> {
+        let shmem = ShmemRo::join(&self.fd)?;
+
+        Ok(unsafe { Consumer::join_start(shmem) }.unwrap())
+    }
+
+    /// Maps this queue read-only and joins it at the next unpublished item.
+    ///
+    /// # Errors
+    ///
+    /// If `fstat` or `mmap` fails.
+    pub fn join_live(&self) -> std::io::Result<Consumer<M, ShmemRo>> {
+        let shmem = ShmemRo::join(&self.fd)?;
+
+        Ok(unsafe { Consumer::join_live(shmem) }.unwrap())
+    }
+}
+
+unsafe impl<M> Offer for &ConsumerFd<M>
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    const HASH: u64 = ConsumerFd::<M>::HASH;
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// [`Join`] descriptor for joining a [`broadcast_var`](self) queue read-only
+/// at the next unpublished item.
+pub struct LiveJoin<M>(PhantomData<fn() -> M>);
+
+/// Returns a [`Join`] descriptor for joining a [`Consumer<M, ShmemRo>`] at the
+/// next unpublished item.
+#[must_use]
+pub const fn live<M>() -> LiveJoin<M>
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    LiveJoin(PhantomData)
+}
+
+unsafe impl<M> Join for LiveJoin<M>
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    const HASH: u64 = ConsumerFd::<M>::HASH;
+    type Shmem = ShmemRo;
+    type Endpoint = Consumer<M, ShmemRo>;
+    type Error = JoinError;
+
+    unsafe fn join(self, shmem: ShmemRo) -> Result<Self::Endpoint, Self::Error> {
+        unsafe { Consumer::join_live(shmem) }
+    }
+}
+
+/// [`Join`] descriptor for joining a [`broadcast_var`](self) queue read-only
+/// at sequence number 1.
+pub struct StartJoin<M>(PhantomData<fn() -> M>);
+
+/// Returns a [`Join`] descriptor for joining a [`Consumer<M, ShmemRo>`] at
+/// sequence number 1.
+#[must_use]
+pub const fn start<M>() -> StartJoin<M>
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    StartJoin(PhantomData)
+}
+
+unsafe impl<M> Join for StartJoin<M>
+where
+    M: Copy + Send + IntoBytes + Immutable + FromBytes + TypeHash,
+{
+    const HASH: u64 = ConsumerFd::<M>::HASH;
+    type Shmem = ShmemRo;
+    type Endpoint = Consumer<M, ShmemRo>;
+    type Error = JoinError;
+
+    unsafe fn join(self, shmem: ShmemRo) -> Result<Self::Endpoint, Self::Error> {
+        unsafe { Consumer::join_start(shmem) }
+    }
 }
 
 /// Returns the total byte footprint of a queue with `slot_capacity` slots and
